@@ -23,7 +23,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const CURRENT_VERSION = "0.10.0";
+const CURRENT_VERSION = "0.12.0";
 const REPO_URL = "https://github.com/chunshilaioqf/starfruit-skill";
 const CHANGELOG_URL = "https://raw.githubusercontent.com/chunshilaioqf/starfruit-skill/main/CHANGELOG.md";
 const UPDATE_CHECK_INTERVAL_MS = 7 * 86400 * 1000;
@@ -31,6 +31,96 @@ const UPDATE_CHECK_INTERVAL_MS = 7 * 86400 * 1000;
 function userDataRoot() {
   const home = process.env.HOME || process.env.USERPROFILE || ".";
   return path.join(home, ".starfruit");
+}
+
+// ─────────────────────────── 紧凑二进制 JSON 编码（SFB v1，与主节点/Rust/Python 一致） ───────────────────────────
+
+function binEncode(v) {
+  const parts = [];
+  const encStr = (s) => {
+    const b = Buffer.from(s, "utf8");
+    if (b.length < 256) parts.push(Buffer.from([0x09, b.length]));
+    else { const h = Buffer.alloc(5); h[0] = 0x0a; h.writeUInt32BE(b.length, 1); parts.push(h); }
+    parts.push(b);
+  };
+  const enc = (x) => {
+    if (x === null || x === undefined) parts.push(Buffer.from([0x00]));
+    else if (x === true) parts.push(Buffer.from([0x02]));
+    else if (x === false) parts.push(Buffer.from([0x01]));
+    else if (typeof x === "number") {
+      if (Number.isInteger(x) && x >= 0 && x <= 0xffffffffffffffff) {
+        if (x <= 0xff) parts.push(Buffer.from([0x03, x]));
+        else if (x <= 0xffff) { const b = Buffer.alloc(3); b[0] = 0x04; b.writeUInt16BE(x, 1); parts.push(b); }
+        else if (x <= 0xffffffff) { const b = Buffer.alloc(5); b[0] = 0x05; b.writeUInt32BE(x, 1); parts.push(b); }
+        else { const b = Buffer.alloc(9); b[0] = 0x06; b.writeBigUInt64BE(BigInt(x), 1); parts.push(b); }
+      } else if (Number.isInteger(x) && x < 0) {
+        const b = Buffer.alloc(9); b[0] = 0x07; b.writeBigInt64BE(BigInt(x), 1); parts.push(b);
+      } else {
+        const b = Buffer.alloc(9); b[0] = 0x08; b.writeDoubleBE(x, 1); parts.push(b);
+      }
+    } else if (typeof x === "string") encStr(x);
+    else if (Array.isArray(x)) {
+      if (x.length < 256) parts.push(Buffer.from([0x0b, x.length]));
+      else { const h = Buffer.alloc(5); h[0] = 0x0c; h.writeUInt32BE(x.length, 1); parts.push(h); }
+      for (const item of x) enc(item);
+    } else if (typeof x === "object") {
+      const keys = Object.keys(x);
+      if (keys.length < 256) parts.push(Buffer.from([0x0d, keys.length]));
+      else { const h = Buffer.alloc(5); h[0] = 0x0e; h.writeUInt32BE(keys.length, 1); parts.push(h); }
+      for (const k of keys) { encStr(k); enc(x[k]); }
+    } else throw new Error(`不支持的二进制编码类型: ${typeof x}`);
+  };
+  enc(v);
+  return Buffer.concat(parts);
+}
+
+function binDecode(buf) {
+  const r = { buf, pos: 0 };
+  const v = dec(r, 0);
+  if (r.pos !== buf.length) throw new Error("二进制帧末尾有多余字节");
+  return v;
+}
+
+function take(r, n) {
+  if (r.pos + n > r.buf.length) throw new Error("二进制帧截断");
+  const s = r.buf.slice(r.pos, r.pos + n);
+  r.pos += n;
+  return s;
+}
+
+function dec(r, depth) {
+  if (depth > 64) throw new Error("二进制帧嵌套过深");
+  const tag = take(r, 1)[0];
+  switch (tag) {
+    case 0x00: return null;
+    case 0x01: return false;
+    case 0x02: return true;
+    case 0x03: return take(r, 1)[0];
+    case 0x04: return take(r, 2).readUInt16BE(0);
+    case 0x05: return take(r, 4).readUInt32BE(0);
+    case 0x06: return Number(take(r, 8).readBigUInt64BE(0));
+    case 0x07: return Number(take(r, 8).readBigInt64BE(0));
+    case 0x08: return take(r, 8).readDoubleBE(0);
+    case 0x09: return take(r, take(r, 1)[0]).toString("utf8");
+    case 0x0a: return take(r, take(r, 4).readUInt32BE(0)).toString("utf8");
+    case 0x0b: case 0x0c: {
+      const n = tag === 0x0c ? take(r, 4).readUInt32BE(0) : take(r, 1)[0];
+      const arr = [];
+      for (let i = 0; i < n; i++) arr.push(dec(r, depth + 1));
+      return arr;
+    }
+    case 0x0d: case 0x0e: {
+      const n = tag === 0x0e ? take(r, 4).readUInt32BE(0) : take(r, 1)[0];
+      const obj = {};
+      for (let i = 0; i < n; i++) {
+        const k = dec(r, depth + 1);
+        if (typeof k !== "string") throw new Error("二进制帧对象键不是字符串");
+        obj[k] = dec(r, depth + 1);
+      }
+      return obj;
+    }
+    default: throw new Error(`未知二进制标签 0x${tag.toString(16)}`);
+  }
 }
 
 // ─────────────────────────── 参数解析 ───────────────────────────
@@ -41,6 +131,7 @@ function parseArgs(argv) {
     name: null,
     role: "worker",
     mode: "plain",
+    enc: "bin",
     token: null,
     dataDir: null,
     wakeCmd: null,
@@ -57,6 +148,7 @@ function parseArgs(argv) {
       case "--name": args.name = next(); break;
       case "--role": args.role = next(); break;
       case "--mode": args.mode = next(); break;
+      case "--enc": args.enc = next(); break;
       case "--token": args.token = next(); break;
       case "--data-dir": args.dataDir = next(); break;
       case "--wake-cmd": args.wakeCmd = next(); break;
@@ -80,6 +172,7 @@ const HELP = `starfruit 子节点（Node.js 版）
   --name <name>      节点名（全网唯一，必填；重名在线连接会被拒绝 name_conflict）
   --role <role>      角色标签（默认 worker）
   --mode plain|tls   加密模式，必须与主节点一致（默认 plain）
+  --enc bin|text     帧编码（默认 bin：协商二进制帧省流量；旧主节点自动回退 text）
   --token <jwt>      JWT 令牌（主节点 --issue-token <本节点名> 签发；公网模式必填）
   --data-dir <dir>   运行数据目录（默认 ~/.starfruit/nodes/<name>）
   --wake-cmd <sh>    wake 唤醒钩子：shell 命令（SF_FROM/SF_TO/SF_TEXT/SF_TS）
@@ -142,13 +235,16 @@ class WsClient {
       if (frame.op === 0x8) { this.closed = true; this._rejectAll(new Error("服务端关闭连接")); break; }
       if (frame.op === 0x9) { this._sendFrame(0xa, frame.payload); continue; }
       if (frame.op === 0xa) continue;
+      if ((frame.op === 0x1 || frame.op === 0x2) && this.fragments.length === 0) this.fragOp = frame.op;
       this.fragments.push(frame.payload);
       if (frame.fin) {
-        const text = Buffer.concat(this.fragments).toString("utf8");
+        const data = Buffer.concat(this.fragments);
+        const bin = this.fragOp === 0x2;
         this.fragments = [];
+        const msg = { bin, data };
         const w = this.waiters.shift();
-        if (w) w.resolve(text);
-        else this.inbox.push(text);
+        if (w) w.resolve(msg);
+        else this.inbox.push(msg);
       }
     }
   }
@@ -194,6 +290,10 @@ class WsClient {
 
   sendText(text) {
     this._sendFrame(0x1, Buffer.from(text, "utf8"));
+  }
+
+  sendBinary(buf) {
+    this._sendFrame(0x2, buf);
   }
 
   recv() {
@@ -339,6 +439,8 @@ class Node {
     this.inboxPath = path.join(this.dataDir, `${this.name}.inbox.jsonl`);
     this.outboxPath = path.join(this.dataDir, `${this.name}.outbox.jsonl`);
     this.wakeLog = path.join(this.dataDir, "wake.log");
+    this.useBin = false;
+    this.ready = false;
   }
 
   triggerWake(v) {
@@ -410,13 +512,18 @@ class Node {
     });
     await this.ws.connect();
 
-    this.ws.sendText(JSON.stringify({
+    this.useBin = false;
+    this.ready = false;
+    const reg = {
       action: "register", from: this.name,
       role: this.args.role, mode: this.args.mode, ver: 2,
       token: this.args.token || "",
-    }));
+    };
+    if (this.args.enc === "bin") reg.enc = "bin";
+    this.ws.sendText(JSON.stringify(reg));
 
     const outboxTimer = setInterval(() => {
+      if (!this.ready) return; // 注册回执到达后才发（按协商编码）
       for (const line of this.drainOutbox()) {
         let obj;
         try { obj = JSON.parse(line); } catch (e) { log(`outbox 行 JSON 解析失败: ${e.message}`); continue; }
@@ -424,14 +531,15 @@ class Node {
         obj.type = obj.type || "chat";
         obj.ts = obj.ts || new Date().toLocaleString("zh-CN", { hour12: false });
         obj.text = obj.text || "";
-        this.ws.sendText(JSON.stringify(obj));
+        if (this.useBin) this.ws.sendBinary(binEncode(obj));
+        else this.ws.sendText(JSON.stringify(obj));
       }
     }, 500);
 
     try {
       for (;;) {
-        const text = await this.ws.recv();
-        this.onFrame(text);
+        const frame = await this.ws.recv();
+        this.onFrame(frame);
       }
     } finally {
       clearInterval(outboxTimer);
@@ -439,11 +547,22 @@ class Node {
     }
   }
 
-  onFrame(text) {
-    let v;
-    try { v = JSON.parse(text); } catch { log(`收到非 JSON 帧: ${text.slice(0, 80)}`); return; }
+  onFrame(frame) {
+    let v, text;
+    if (frame.bin) {
+      try { v = binDecode(frame.data); } catch (e) { log(`二进制帧解析失败: ${e.message}`); return; }
+      text = JSON.stringify(v);
+    } else {
+      text = frame.data.toString("utf8");
+      try { v = JSON.parse(text); } catch { log(`收到非 JSON 帧: ${text.slice(0, 80)}`); return; }
+    }
 
     if (v.system) {
+      if (v.code === "registered") {
+        this.useBin = this.args.enc === "bin" && v.enc === "bin";
+        this.ready = true;
+        log(`注册成功（帧编码 ${this.useBin ? "bin 二进制" : "text 文本"}）`);
+      }
       if (v.code === "mode_mismatch") {
         log(`加密模式不匹配（服务端报错）：${v.detail}`);
         process.exit(2);
@@ -488,6 +607,10 @@ function main() {
   if (args.help || !args.name) {
     console.log(HELP);
     process.exit(args.help ? 0 : 1);
+  }
+  if (args.enc !== "bin" && args.enc !== "text") {
+    console.error("--enc 只能是 bin|text");
+    process.exit(1);
   }
   if (!args.dataDir) {
     args.dataDir = path.join(userDataRoot(), "nodes", args.name);

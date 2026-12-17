@@ -1,13 +1,14 @@
 ---
 name: starfruit
-description: "局域网多 Agent/多节点 WS 协同基建：唯一主节点（Rust，含只读 Web 可视化面板）+ 多种子节点（Rust/Python/Node.js），支持加密(wss)/非加密(ws)双模式、模式不匹配向对方报错、离线队列、消息历史；所有节点后台运行并自建保活，复用 agent hooks 被动唤醒会话，主节点可生成工作团队「加入团队」提示词。适用于需要多节点后台协同、任务派发/上报、消息流转可视化与唤醒对话对接的场景。"
+description: "局域网多 Agent/多节点 WS 协同基建：唯一主节点（Rust，含 Web 可视化面板 + 本机节点管理）+ 多种子节点（Rust/Python/Node.js），支持加密(wss)/非加密(ws)双模式、二进制帧传输（协商省流量提速）、模式不匹配向对方报错、离线队列、消息历史；所有节点后台运行并自建保活，复用 agent hooks 被动唤醒会话，主节点可生成工作团队「加入团队」提示词。适用于需要多节点后台协同、任务派发/上报、消息流转可视化与唤醒对话对接的场景。"
 metadata: { "openclaw": { "emoji": "⭐" } }
 ---
 
 # starfruit（杨桃）—— 多节点 WS 协同 SKILL
 
 星型拓扑消息枢纽：**一个主节点（管理者，全网唯一）+ 任意多个子节点（执行者）**。
-一机可跑多节点；协议支持加密/非加密双模式；主节点带只读 Web 面板（消息流动画）。
+一机可跑多节点；协议支持加密/非加密双模式与紧凑二进制帧（协商，旧端自动回退文本）；
+主节点带 Web 面板（消息流动画 + 接入地址复制 + 仅限本机的节点管理）。
 所有节点都是**脱离 agent 会话的后台进程**，自建**保活**机制常驻在线，并复用 agent 的
 **hooks 技术被动接收主节点任务、唤醒当前 agent 继续工作**。
 主节点启动后可一键生成**工作团队**各成员"加入团队"的完整提示词。
@@ -107,7 +108,10 @@ cd <skill目录>/nodes/rust && cargo build --release # 产出 nodes/rust/target/
 > 端口规则：所有模式端口必须 **≥10001**，默认 hub `10001` / 面板 `10002`，被占用时自动 +1。
 
 启动后打开面板：`http://127.0.0.1:10002`（tls 模式为 `https://`，自签证书需浏览器信任）。
-面板**无鉴权、全只读**：节点拓扑、消息流转（带动画）、消息历史、统计。
+面板可视化**无鉴权、只读**：节点拓扑、消息流转（带动画）、消息历史、统计；
+**接入地址栏**按部署模式显示本机/局域网/公网地址并支持单独复制；
+**节点管理弹窗仅限本机（127.0.0.1）**：添加/修改/删除节点（名册落盘 `team.json`）、
+签发/重签/复制 JWT 令牌、三种网络接入地址复制（写请求须带 `X-Starfruit-Admin: 1` 头）。
 
 ### 3. 启动子节点（任选一种实现，功能等价）
 
@@ -129,6 +133,7 @@ node nodes/nodejs/starfruit-node.js --name worker-c --mode plain
 - `--name` **全网唯一**：在线重名会被拒绝（`name_conflict`，退出码 4，不顶替旧连接）；一台机器可启动多个节点进程；
 - `--data-dir` 缺省为 `~/.starfruit/nodes/<name>`（用户级，跨 OS 统一）；
 - `--mode` **必须与主节点一致**，否则连接时主节点会**向该节点报错**（`mode_mismatch`）；
+- `--enc bin|text` 帧编码（默认 `bin`：注册协商二进制帧省流量提速；旧主节点自动回退 `text`）；
 - `--server ws://127.0.0.1:10001` 指定主节点地址（**默认 `ws://127.0.0.1:10001`**；跨机填主节点的局域网 IP）；
 - `--token <令牌>`：主节点启用 JWT 时**必填**，缺失或校验失败回执 `unauthorized` 并断开（退出码 3）。
 
@@ -156,8 +161,9 @@ STARFRUIT_WAKE_CMD='<你的 agent 唤醒命令>' \
 ## 协议摘要（详见 docs/protocol.md）
 
 - 帧：JSON 文本，`{"from","to","type","text","ts"}`；`to` 支持 `"all"` 广播；
+  v0.12.0 起可协商紧凑二进制帧（注册 `enc:"bin"`，回执确认；旧端自动回退文本）；
 - 类型：`task / status / done / blocked / idle / notice / chat / wake`；
-- 注册：首帧 `{"action":"register","from":"<name>","role":"worker|manager","mode":"plain|tls","ver":2}`；
+- 注册：首帧 `{"action":"register","from":"<name>","role":"worker|manager","mode":"plain|tls","ver":2,"enc":"bin|text"}`；
 - 回执：`registered / sent / queued / queued_delivered / broadcast_ok / no_such_peer / bad_msg / warn / mode_mismatch / unauthorized / name_conflict`；
 - **名称唯一**：在线重名注册回执 `name_conflict` 并断开（客户端退出码 4，不顶替旧连接）；
 - 离线队列：定向消息对端不在线暂存（每对端 200 条 FIFO），注册后自动投递；广播不补发。

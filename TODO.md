@@ -126,3 +126,13 @@
 - 方案：统一加花括号；url watcher 先过滤 `api\.trycloudflare\.com` 再解析（注意 grep 对含非法字节行的 locale 行为，断言用字节级匹配）
 - 风险：wake-setup:33 的 WAKE_CMD 串变更需同步各已部署机器，否则旧部署唤醒命令仍是旧串
 - 备注/进度：待办
+
+### T-15 二进制帧传输 + 面板本机节点管理 + 接入地址栏
+- 状态：已完成
+- 创建：2026-12-18　完成：2026-12-18
+- 目标：①在保持现有功能与兼容性的前提下增加二进制数据传输，减少传输量、提升速度；②Web 面板（仅 127.0.0.1 本机、无鉴权）新增独立节点管理弹窗：添加/修改/删除节点，支持复制令牌与本机/局域网/公网三种网络地址；③主界面按启动（部署）方式显示本机/局域网/公网接入地址并支持单独复制；④提交并推送两个仓库。
+- 验收标准：①注册 enc 协商 + 回执确认，双向 Binary 帧；旧端回退文本；三语言客户端 --enc bin|text；离线队列投递按目标编码转换；单测覆盖编解码往返/截断/省字节；②/api/manage/* 仅回环 + X-Starfruit-Admin:1 头，增删改/重签落盘 team.json+tokens.json 并联动 /team、team-prompts.md、starfruit-nodes.md；③/api/info + 地址栏按 deploy 显示、单独复制；④e2e 全通过 + 真实 Chrome 实测面板；⑤版本三处同步 + CHANGELOG + 协议文档。
+- 涉及：master/src/{binary,admin,protocol,hub,agent,web,main,nodesdoc}.rs、master/static/{index.html,app.js,style.css}、nodes/rust/src/{main,binary}.rs、nodes/python/starfruit_node.py、nodes/nodejs/starfruit-node.js、docs/protocol.md、SKILL.md、README.md、README.en.md、tests/e2e.sh、CHANGELOG.md、TODO.md、VERSION、master/Cargo.toml、nodes/rust/Cargo.toml
+- 方案：自定义 SFB v1 标签-长度-值编码（零新依赖，三语言标准库可实现）；Peers 表携带 bin 标志按连接编码转发；Admin 模块持共享名册（Arc<Mutex<Option<Team>>>）与令牌表，web 层按对端回环 + 自定义头拦截写操作；前端地址栏 + 管理弹窗（内联编辑行）。
+- 风险：①二进制帧与旧端互通——服务端恒接受双格式、客户端待 registered 确认后才发 bin；②面板写接口 CSRF——回环拦截 + 自定义头（跨站简单请求无法携带）；③改名与令牌 sub 绑定——在线节点禁止改名，改名即重签；④删除最后一个成员时 team.json 置空会导致启动加载失败——空名册删文件且启动容忍缺失。
+- 备注/进度：已完成。master 30 单测 + Rust 节点 6 单测通过、clippy 0 警告；e2e 120 断言全过（新增第 17/18 段：enc 协商/跨编码互通/二进制离线投递/管理 API 鉴权与增删改/地址信息）；真实 Chrome headless 实测 28 项全过（地址栏单独复制、管理弹窗增删改、令牌复制内容校验、中英切换、无未捕获 JS 异常）；lan/public 部署 /api/info 地址输出实测正确。开发全程避开生产（10001/10002），测试用 195xx/197xx 端口，清理仅按精确 PID。VERSION 0.12.0。

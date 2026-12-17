@@ -10,7 +10,7 @@
 ⭐ **A star-topology message hub**: **one master node (Rust) + any number of worker nodes
 (Rust / Python / Node.js)**. Built for LAN multi-node collaboration (multiple nodes per machine),
 with encrypted / non-encrypted dual modes (a mode mismatch is **reported back to the peer**),
-a read-only web dashboard (animated message flow), an offline queue, message history and wake hooks.
+a web dashboard (animated message flow + localhost-only node management), an offline queue, message history, wake hooks and compact binary frame transport.
 
 - **Runs as installed**: Rust components are built locally with `cargo build` (no prebuilt binaries);
   the Python / Node.js workers are **dependency-free**;
@@ -41,7 +41,7 @@ a read-only web dashboard (animated message flow), an offline queue, message his
   - [Wake hooks](#wake-hooks-agent-integration-point)
   - [Running as a daemon & keep-alive](#running-as-a-daemon--keep-alive)
   - [Work teams (team)](#work-teams-team)
-  - [Read-only web dashboard](#read-only-web-dashboard)
+  - [Web dashboard](#web-dashboard)
 - [Protocol summary](#protocol-summary)
 - [Repository layout](#repository-layout)
 - [Development & testing](#development--testing)
@@ -59,7 +59,7 @@ a read-only web dashboard (animated message flow), an offline queue, message his
 | **Dual run modes** | `plain` (unencrypted `ws://`) and `tls` (encrypted `wss://`); on a mode mismatch the hub **reports the error to the peer** and disconnects |
 | **Offline queue** | Messages for an offline peer are queued (200 FIFO entries per peer) and replayed once that peer reconnects and registers |
 | **Message history** | In-memory ring buffer (5000 entries by default) plus an unbounded JSONL file; the dashboard pages through it |
-| **Read-only dashboard** | Node topology, animated message flow, history and stats; **no auth, read-only**, exposes no write operations |
+| **Web dashboard** | Node topology, animated message flow, history and stats (read-only visuals); **localhost-only node management** (add/edit/delete, token & address copy, 127.0.0.1 only) |
 | **Wake hooks** | On `type=wake` a node runs a command / HTTP callback / sentinel file write, so an agent can be woken |
 | **Hooks-driven passive wake** | Reuse the agent's hook mechanism: `scripts/starfruit-wake-bridge.sh` tails `wake.log` and wakes the session to continue working on a master task |
 | **Daemon mode + keep-alive** | `--daemon` detaches from the terminal and writes a pidfile plus logs; `scripts/starfruit-keepalive.sh` (or systemd) restarts the process after an abnormal exit |
@@ -89,14 +89,14 @@ flowchart TB
             QUEUE["Offline queue<br/>200 FIFO entries per peer"]
             HIST["Message history<br/>ring buffer + JSONL"]
             WAKE["Wake event dispatch"]
-            WEB["Read-only dashboard<br/>--web-addr 127.0.0.1:10002<br/>HTTP + SSE"]
+            WEB["Web dashboard<br/>--web-addr 127.0.0.1:10002<br/>HTTP + SSE"]
         end
         N1["worker-a<br/>Rust: starfruit-node"]
         N2["worker-b<br/>Python: starfruit_node.py"]
         N3["worker-c<br/>Node.js: starfruit-node.js"]
     end
 
-    BROWSER["Browser (read-only observer)"]
+    BROWSER["Browser (observer + localhost admin)"]
 
     N1 -- "ws:// / wss://" --> HUB
     N2 -- "ws:// / wss://" --> HUB
@@ -113,7 +113,7 @@ flowchart TB
 
 | Role | Count | Responsibility |
 |---|---|---|
-| **Master (manager / hub)** | exactly one | Message routing, offline queue, history, TLS endpoint, read-only web dashboard, wake dispatch, built-in manager endpoint |
+| **Master (manager / hub)** | exactly one | Message routing, offline queue, history, TLS endpoint, web dashboard (with localhost node management), wake dispatch, built-in manager endpoint |
 | **Worker** | any | Connects, registers, takes tasks, executes and reports; implemented in any language by an agent, script or tool |
 
 > Node names are **unique network-wide**: registering a name that is already **online** is rejected
@@ -262,7 +262,7 @@ open http://127.0.0.1:10002     # https:// under tls mode; the browser must trus
 | `--deploy local\|lan\|public` | `local` | Deployment mode: `local` binds loopback only (safest), `lan` binds a LAN IP, `public` requires a concrete IP + `--mode tls` + JWT (see [Deploy modes](#deploy-modes-and-listen-address-rules)) |
 | `--mode plain\|tls` | `plain` | Run mode: unencrypted `ws://` / encrypted `wss://` |
 | `--hub-addr <addr>` | `127.0.0.1:10001` | Bind address of the WS hub (`0.0.0.0` is **rejected**; port must be ≥ 10001, auto +1 if in use) |
-| `--web-addr <addr>` | `127.0.0.1:10002` | Bind address of the read-only dashboard (`0.0.0.0` is **rejected**; port must be ≥ 10001, auto +1 if in use) |
+| `--web-addr <addr>` | `127.0.0.1:10002` | Bind address of the web dashboard (`0.0.0.0` is **rejected**; port must be ≥ 10001, auto +1 if in use) |
 | `--cert <path>` | auto-generated | TLS certificate PEM (a self-signed cert is created under `--data-dir` by default) |
 | `--key <path>` | auto-generated | TLS private key PEM (provide together with `--cert`) |
 | `--jwt-secret <s>` | auto-generated | JWT signing secret; if omitted, a 32-byte random hex secret is generated at `data-dir/jwt-secret` (mode 0600) |
@@ -457,10 +457,14 @@ the prompts appear in three copyable "code areas":
 
 Read-only endpoints: `GET /team`, `GET /api/team`, `GET /team-prompts.md`.
 
-### Read-only web dashboard
+### Web dashboard
 
 - URL: `http://127.0.0.1:10002` (`https://` in `tls` mode);
-- **No auth, read-only**: node topology (canvas animation), message flow, history and stats;
+- **No-auth read-only visuals**: node topology (canvas animation), message flow, history and stats;
+- **Join-address bar**: local / LAN / public (Tunnel) addresses shown per deploy mode, each with its own copy button;
+- **Node management modal** (localhost 127.0.0.1 only; writes require the `X-Starfruit-Admin: 1` header):
+  add / edit / delete nodes (roster persisted to `team.json`), issue & reissue JWT tokens (one-click copy),
+  copy the three network join addresses; changes refresh `/team`, `team-prompts.md` and `starfruit-nodes.md`;
 - **Bilingual**: Chinese / English toggle in the top bar (default Chinese, persisted in localStorage);
 - **History modal**: opened by the button after the live-connection chip, 80vw×80vh (min 640×320),
   paging / filtering;
@@ -473,7 +477,8 @@ Read-only endpoints: `GET /team`, `GET /api/team`, `GET /team-prompts.md`.
 - **Update banner + GitHub link**: a top banner appears when a newer version is detected; the footer
   carries the repository link and version;
 - Main endpoints: `GET /`, `GET /api/nodes`, `GET /api/messages?limit=&before=`, `GET /api/stats`,
-  `GET /events` (SSE), plus the work-team endpoints `GET /team`, `GET /api/team`, `GET /team-prompts.md`.
+  `GET /api/info`, `GET /events` (SSE), plus the work-team endpoints `GET /team`, `GET /api/team`, `GET /team-prompts.md`;
+  localhost admin: `GET /api/manage/nodes`, `POST /api/manage/{add,update,delete,token}`.
 
 ---
 
@@ -482,9 +487,10 @@ Read-only endpoints: `GET /team`, `GET /api/team`, `GET /team-prompts.md`.
 See [docs/protocol.md](docs/protocol.md) for the full starfruit protocol v2.
 
 - **Frame**: JSON text `{"from","to","type","text","ts"}`; `to` accepts `"all"` for broadcast
-  (a sender never receives its own broadcast);
+  (a sender never receives its own broadcast); since v0.12.0 a **compact binary encoding** can be
+  negotiated (`enc:"bin"` in the register frame, confirmed in the receipt; older peers fall back to text);
 - **Types**: `task / status / done / blocked / idle / notice / chat / wake`;
-- **Register**: first frame `{"action":"register","from":"<name>","role":"worker|manager","mode":"plain|tls","ver":2}`,
+- **Register**: first frame `{"action":"register","from":"<name>","role":"worker|manager","mode":"plain|tls","ver":2,"enc":"bin|text"}`,
   plus an optional `"token":"<jwt>"` field whenever the master enforces JWT;
 - **Receipts**: `registered / sent / queued / queued_delivered / broadcast_ok / no_such_peer / bad_msg / warn / mode_mismatch / unauthorized / name_conflict`;
 - **Offline queue**: messages for an offline peer are queued (200 FIFO entries per peer) and delivered

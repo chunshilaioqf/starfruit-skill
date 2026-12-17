@@ -11,9 +11,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 use crate::auth::TokenAuth;
-use crate::protocol::{
-    now_ms, registered_json, sniff, sys_json, Mode, Sniff, State, BACKLOG_CAP,
-};
+use crate::protocol::{now_ms, sniff, sys_json, Mode, Sniff, State, BACKLOG_CAP};
 
 /// 路由结果回执（返回给发送方的 `system` 帧 JSON）。
 /// 路由逻辑与连接层解耦：内置管理者端点与 WS 连接共用。
@@ -67,9 +65,15 @@ pub async fn route(state: &Arc<State>, from: &str, v: &Value) -> String {
             .iter()
             .filter(|(name, _)| name.as_str() != from)
             .count();
-        for (name, sender) in map.iter() {
+        let mut bin_payload: Option<Vec<u8>> = None;
+        for (name, peer) in map.iter() {
             if name.as_str() != from {
-                let _ = sender.send(Message::text(payload.clone()));
+                if peer.bin {
+                    let b = bin_payload.get_or_insert_with(|| crate::binary::encode(&frame));
+                    let _ = peer.tx.send(Message::Binary(b.clone()));
+                } else {
+                    let _ = peer.tx.send(Message::text(payload.clone()));
+                }
                 let mut reg = state.registry.lock().await;
                 if let Some(m) = reg.get_mut(name.as_str()) {
                     m.msgs_in += 1;
@@ -87,8 +91,8 @@ pub async fn route(state: &Arc<State>, from: &str, v: &Value) -> String {
             reg.contains_key(&to)
         };
         let map = state.peers.lock().await;
-        if let Some(sender) = map.get(&to) {
-            let _ = sender.send(Message::text(payload.clone()));
+        if let Some(peer) = map.get(&to) {
+            peer.send_frame(&frame, &payload);
             drop(map);
             let mut reg = state.registry.lock().await;
             if let Some(m) = reg.get_mut(&to) {
@@ -174,9 +178,10 @@ pub async fn serve(
         _ => Stream::Plain(Box::new(tokio_tungstenite::accept_async(raw).await?)),
     };
 
-    // ③ WS 帧循环（v1.1 语义 + v2 注册校验）。
+    // ③ WS 帧循环（v1.1 语义 + v2 注册校验 + v0.12.0 二进制协商）。
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let mut my_name: Option<String> = None;
+    let mut my_bin = false;
 
     macro_rules! split_loop {
         ($sink:expr, $incoming:expr) => {{
@@ -195,12 +200,31 @@ pub async fn serve(
                     Ok(Message::Close(_)) => break,
                     Ok(Message::Text(text)) => {
                         if let Some(done) = handle_text(
-                            &state, &out_tx, &mut my_name, &text, mode, &auth,
+                            &state, &out_tx, &mut my_name, &mut my_bin, &text, mode, &auth,
                         )
                         .await
                         {
                             if done {
                                 break;
+                            }
+                        }
+                    }
+                    Ok(Message::Binary(buf)) => {
+                        match crate::binary::decode(&buf) {
+                            Ok(v) => {
+                                if let Some(true) = handle_value(
+                                    &state, &out_tx, &mut my_name, &mut my_bin, v, mode, &auth,
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = out_tx.send(Message::text(sys_json(
+                                    "bad_msg",
+                                    &format!("二进制帧解析失败: {e}"),
+                                )));
                             }
                         }
                     }
@@ -254,6 +278,7 @@ async fn handle_text(
     state: &Arc<State>,
     out_tx: &mpsc::UnboundedSender<Message>,
     my_name: &mut Option<String>,
+    my_bin: &mut bool,
     text: &str,
     mode: Mode,
     auth: &Option<Arc<TokenAuth>>,
@@ -268,8 +293,31 @@ async fn handle_text(
             return None;
         }
     };
+    handle_value(state, out_tx, my_name, my_bin, v, mode, auth).await
+}
 
-    // 注册帧：{"action":"register","from":"<名字>","role":?,"mode":?,"ver":?}
+/// 按连接协商的编码发送系统回执（bin 连接回二进制帧，否则文本）。
+fn send_sys(out_tx: &mpsc::UnboundedSender<Message>, bin: bool, code: &str, detail: &str) {
+    let v = serde_json::json!({ "system": true, "code": code, "detail": detail });
+    let msg = if bin {
+        Message::Binary(crate::binary::encode(&v))
+    } else {
+        Message::text(v.to_string())
+    };
+    let _ = out_tx.send(msg);
+}
+
+/// 处理一帧（文本 JSON 解析后与二进制解码后共用）；返回 `Some(true)` 表示应关闭连接。
+async fn handle_value(
+    state: &Arc<State>,
+    out_tx: &mpsc::UnboundedSender<Message>,
+    my_name: &mut Option<String>,
+    my_bin: &mut bool,
+    v: Value,
+    mode: Mode,
+    auth: &Option<Arc<TokenAuth>>,
+) -> Option<bool> {
+    // 注册帧：{"action":"register","from":"<名字>","role":?,"mode":?,"ver":?,"enc":?}
     if v.get("action").and_then(|a| a.as_str()) == Some("register") {
         let name = v
             .get("from")
@@ -278,28 +326,27 @@ async fn handle_text(
             .trim()
             .to_string();
         if name.is_empty() {
-            let _ = out_tx.send(Message::text(sys_json("bad_msg", "register 缺少 from")));
+            send_sys(out_tx, *my_bin, "bad_msg", "register 缺少 from");
             return None;
         }
         // v2：注册帧声明的加密模式必须与服务端一致，否则向对方报错并断开。
         if let Some(declared) = v.get("mode").and_then(|m| m.as_str()) {
             match Mode::parse(declared) {
                 None => {
-                    let _ = out_tx.send(Message::text(sys_json(
-                        "bad_msg",
-                        "mode 只能是 plain|tls",
-                    )));
+                    send_sys(out_tx, *my_bin, "bad_msg", "mode 只能是 plain|tls");
                     return None;
                 }
                 Some(m) if m != mode => {
-                    let _ = out_tx.send(Message::text(sys_json(
+                    send_sys(
+                        out_tx,
+                        *my_bin,
                         "mode_mismatch",
                         &format!(
                             "server={} client={declared}，加密方式不一致，请以 --mode {} 启动节点后重连",
                             mode.as_str(),
                             mode.as_str()
                         ),
-                    )));
+                    );
                     // 报错帧必须先落到对端：连同 Close 一起入队，由写任务按序冲刷后再断开。
                     let _ = out_tx.send(Message::Close(None));
                     eprintln!("[hub] {name} 加密模式不匹配（server={} client={declared}），已报错断开", mode.as_str());
@@ -312,7 +359,7 @@ async fn handle_text(
         if let Some(auth) = auth {
             let token = v.get("token").and_then(|t| t.as_str()).unwrap_or("");
             let reject = |detail: String| {
-                let _ = out_tx.send(Message::text(sys_json("unauthorized", &detail)));
+                send_sys(out_tx, *my_bin, "unauthorized", &detail);
                 let _ = out_tx.send(Message::Close(None));
                 eprintln!("[hub] {name} JWT 校验失败：{detail}");
             };
@@ -332,23 +379,35 @@ async fn handle_text(
             .unwrap_or("worker")
             .to_string();
         let ver = v.get("ver").and_then(|r| r.as_u64()).unwrap_or(1);
+        // v0.12.0：客户端声明 enc=bin 即启用紧凑二进制帧（旧客户端缺省 text，完全兼容）。
+        let bin = v.get("enc").and_then(|e| e.as_str()) == Some("bin");
+        let enc_str = if bin { "bin" } else { "text" };
 
         let mut map = state.peers.lock().await;
         // 名称唯一规则：名字已被在线连接占用 → 拒绝（name_conflict），不顶替。
         // 旧连接断开（离线）后同名可重新注册。
         if map.contains_key(&name) {
-            let _ = out_tx.send(Message::text(sys_json(
+            send_sys(
+                out_tx,
+                *my_bin,
                 "name_conflict",
                 &format!(
                     "节点名 {name} 已被在线连接占用：节点名称全网唯一，请更换名称，或待旧连接断开后重试"
                 ),
-            )));
+            );
             let _ = out_tx.send(Message::Close(None));
             eprintln!("[hub] {name} 名称冲突（已有同名在线连接），已拒绝");
             return None;
         }
-        map.insert(name.clone(), out_tx.clone());
+        map.insert(
+            name.clone(),
+            crate::protocol::Peer {
+                tx: out_tx.clone(),
+                bin,
+            },
+        );
         *my_name = Some(name.clone());
+        *my_bin = bin;
         let online = map.len();
 
         // 注册成功即自动投递该名字的离线积压（v1.1）。
@@ -365,14 +424,18 @@ async fn handle_text(
             meta.role = role.clone();
             meta.online = true;
             meta.connected_at_ms = now_ms();
+            meta.enc = enc_str.to_string();
         }
-        let _ = out_tx.send(Message::text(registered_json(
-            &name,
-            waited,
-            mode.as_str(),
-            ver,
-        )));
-        eprintln!("[hub] 注册: {name}（role={role}，在线 {online}，backlog {waited}）");
+        let registered = serde_json::json!({
+            "system": true, "code": "registered", "detail": name,
+            "backlog": waited, "mode": mode.as_str(), "ver": ver, "enc": enc_str,
+        });
+        let _ = out_tx.send(if bin {
+            Message::Binary(crate::binary::encode(&registered))
+        } else {
+            Message::text(registered.to_string())
+        });
+        eprintln!("[hub] 注册: {name}（role={role}，enc={enc_str}，在线 {online}，backlog {waited}）");
         state.emit(
             "node_join",
             serde_json::json!({ "name": name, "role": role, "ts_ms": now_ms() }),
@@ -381,7 +444,13 @@ async fn handle_text(
         if !pending.is_empty() {
             let total = pending.len();
             for (i, msg) in pending.iter().enumerate() {
-                let _ = out_tx.send(Message::text(msg.text.clone()));
+                if bin {
+                    if let Ok(v) = serde_json::from_str::<Value>(&msg.text) {
+                        let _ = out_tx.send(Message::Binary(crate::binary::encode(&v)));
+                    }
+                } else {
+                    let _ = out_tx.send(Message::text(msg.text.clone()));
+                }
                 state
                     .record(serde_json::json!({
                         "from": msg.from, "to": name, "type": "chat",
@@ -389,11 +458,12 @@ async fn handle_text(
                         "status": "queued_delivered",
                     }))
                     .await;
-                if let Some(sender) = map.get(&msg.from) {
-                    let _ = sender.send(Message::text(sys_json(
-                        "queued_delivered",
-                        &format!("to={name} seq={}/{}", i + 1, total),
-                    )));
+                if let Some(peer) = map.get(&msg.from) {
+                    let detail = format!("to={name} seq={}/{}", i + 1, total);
+                    let sys = serde_json::json!({
+                        "system": true, "code": "queued_delivered", "detail": detail,
+                    });
+                    peer.send_frame(&sys, &sys.to_string());
                 }
             }
             eprintln!("[hub] {name} 上线，投递离线积压 {total} 条");
@@ -407,7 +477,13 @@ async fn handle_text(
         .or_else(|| v.get("from").and_then(|f| f.as_str()).map(str::to_string))
         .unwrap_or_else(|| "(unknown)".to_string());
     let receipt = route(state, &from, &v).await;
-    let _ = out_tx.send(Message::text(receipt));
+    if *my_bin {
+        if let Ok(rv) = serde_json::from_str::<Value>(&receipt) {
+            let _ = out_tx.send(Message::Binary(crate::binary::encode(&rv)));
+        }
+    } else {
+        let _ = out_tx.send(Message::text(receipt));
+    }
     None
 }
 

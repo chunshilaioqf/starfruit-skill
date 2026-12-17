@@ -38,7 +38,10 @@ pub async fn run(state: Arc<State>, cfg: AgentCfg) {
     // 注册为在线节点（internal），接收定向/广播消息。
     {
         let mut map = state.peers.lock().await;
-        map.insert(cfg.name.clone(), tx);
+        map.insert(
+            cfg.name.clone(),
+            crate::protocol::Peer { tx, bin: false },
+        );
     }
     {
         let mut reg = state.registry.lock().await;

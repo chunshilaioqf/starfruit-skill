@@ -12,7 +12,7 @@ use crate::protocol::State;
 use crate::team::Team;
 use crate::update::{CURRENT_VERSION, REPO_URL};
 
-/// 文档渲染上下文（启动时确定）。
+/// 文档渲染上下文（启动时确定；名册与面板管理共享，改动即时反映）。
 #[derive(Clone)]
 pub struct DocCtx {
     pub doc_path: PathBuf,
@@ -22,7 +22,7 @@ pub struct DocCtx {
     pub server: String,
     pub web: String,
     pub data_dir: String,
-    pub team: Option<Team>,
+    pub team: Arc<tokio::sync::Mutex<Option<Team>>>,
     pub jwt: bool,
     /// `--tunnel-url` 显式指定（缺省读 `~/.starfruit/tunnel/url`）。
     pub tunnel_url: Option<String>,
@@ -101,6 +101,7 @@ pub fn save_tokens(data_dir: &Path, tokens: &HashMap<String, String>) {
 /// 渲染文档全文。
 pub async fn render(state: &Arc<State>, ctx: &DocCtx, tokens: &HashMap<String, String>) -> String {
     let reg = state.registry.lock().await;
+    let team_guard = ctx.team.lock().await;
     let online = |name: &str| reg.get(name).map(|m| m.online).unwrap_or(false);
     let tunnel = ctx.tunnel();
     let now = crate::protocol::now_ms();
@@ -116,7 +117,7 @@ pub async fn render(state: &Arc<State>, ctx: &DocCtx, tokens: &HashMap<String, S
          | 部署模式 | `{deploy}` |\n\
          | 运行模式 | `{mode}`（子节点 --mode 必须一致） |\n\
          | 消息枢纽 | `{server}` |\n\
-         | 只读面板 | {web} |\n",
+         | Web 面板 | {web} |\n",
         ts = fmt_ts(now),
         manager = ctx.manager_name,
         deploy = ctx.deploy,
@@ -136,7 +137,7 @@ pub async fn render(state: &Arc<State>, ctx: &DocCtx, tokens: &HashMap<String, S
     ));
 
     // 团队成员表 + 每成员连接提示词（含真实令牌）。
-    if let Some(team) = &ctx.team {
+    if let Some(team) = team_guard.as_ref() {
         md.push_str(&format!("## 工作团队：{}\n\n", team.name));
         md.push_str("| 成员 | 角色 | 在线 | 令牌 |\n|---|---|---|---|\n");
         for m in &team.members {
@@ -166,8 +167,7 @@ pub async fn render(state: &Arc<State>, ctx: &DocCtx, tokens: &HashMap<String, S
     }
 
     // 其它已注册节点（非团队成员）。
-    let team_names: Vec<&str> = ctx
-        .team
+    let team_names: Vec<&str> = team_guard
         .as_ref()
         .map(|t| t.members.iter().map(|m| m.name.as_str()).collect())
         .unwrap_or_default();
@@ -248,7 +248,7 @@ pub fn spawn_updater(state: Arc<State>, ctx: DocCtx) {
                 ev = rx.recv() => {
                     if let Ok(v) = ev {
                         let kind = v["ev"].as_str().unwrap_or("");
-                        if kind == "node_join" || kind == "node_leave" {
+                        if kind == "node_join" || kind == "node_leave" || kind == "team_changed" {
                             write_if_changed(&state, &ctx).await;
                         }
                     }
@@ -306,7 +306,7 @@ mod tests {
             server: "wss://127.0.0.1:10001".into(),
             web: "https://127.0.0.1:10002".into(),
             data_dir: "/tmp/sf".into(),
-            team: Some(team),
+            team: Arc::new(tokio::sync::Mutex::new(Some(team))),
             jwt: true,
             tunnel_url: Some("https://example.trycloudflare.com".into()),
         };

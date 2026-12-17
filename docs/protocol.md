@@ -19,7 +19,7 @@
 
 | 角色 | 数量 | 职责 |
 |---|---|---|
-| **主节点 manager/hub** | 全网唯一 | 消息路由、离线队列、历史记录、Web 只读面板、唤醒事件分发 |
+| **主节点 manager/hub** | 全网唯一 | 消息路由、离线队列、历史记录、Web 面板（含本机节点管理）、唤醒事件分发 |
 | **子节点 worker** | 任意 | 领任务、执行、上报；由 agent/脚本/工具以任意语言接入 |
 
 - 节点**名字全网唯一**（同名重连顶掉旧连接，v1.1 语义）。
@@ -85,17 +85,21 @@ v2 注册帧新增 `mode` 字段，与服务端实际模式不一致时，回执
 
 ```json
 {"action": "register", "from": "worker-a", "role": "worker",
- "mode": "plain", "ver": 2, "token": "<JWT 令牌>"}
+ "mode": "plain", "ver": 2, "enc": "bin", "token": "<JWT 令牌>"}
 ```
 
 - `role`：`manager` / `worker`（仅展示用）；`ver`：协议版本，缺省按 1 兼容。
+- `enc`：**v0.12.0** 帧编码协商——`bin` 请求紧凑二进制帧（见 §4.1），缺省 `text`（JSON 文本）。
 - `token`：JWT 令牌（见 §3.1）；仅在主节点开启 JWT 校验（`--require-jwt`）时必需。
 - 服务端回执：
 
 ```json
 {"system": true, "code": "registered", "detail": "worker-a",
- "backlog": 0, "mode": "plain", "ver": 2}
+ "backlog": 0, "mode": "plain", "ver": 2, "enc": "bin"}
 ```
+
+- 回执 `enc` 为**协商结果**：服务端支持且客户端请求 `bin` 时为 `bin`，否则 `text`。
+  旧主节点不认识 `enc` 字段（回执无 `enc`），客户端按 `text` 处理——双向完全兼容。
 
 - **节点名称全网唯一**：若注册名已被**在线**连接占用，服务端回执 `name_conflict` 并**主动 Close**，
   三语言客户端收到后以**退出码 4** 退出（**不顶替**旧连接）；旧连接断开后同名方可重新注册。
@@ -129,6 +133,33 @@ v2 注册帧新增 `mode` 字段，与服务端实际模式不一致时，回执
 - v2 新增 `type=wake`：**唤醒消息**——接收方应触发其唤醒钩子（见 §6），用于"唤醒对话"。
 - 消息类型语义沿用 ws_protocol v1.1 §4（task/status/done/blocked/idle/notice/chat）。
 
+### 4.1 紧凑二进制帧（v0.12.0，SFB v1）
+
+协商 `enc=bin` 后，该连接**双向**的数据帧改用 WebSocket Binary 帧承载紧凑二进制编码，
+去掉 JSON 的引号/括号/冒号/转义开销（典型消息帧省 30%+ 字节），并跳过文本帧 UTF-8 校验，
+降低解析成本、提升吞吐。注册帧本身仍为 JSON 文本（协商先于编码生效）。
+
+- 服务端**始终同时接受**文本与二进制帧（按帧类型解码），协商只影响服务端→该连接的回执/转发编码；
+- 客户端在收到 `registered` 回执确认 `enc=bin` 后才开始发送二进制帧（旧服务端自动回退文本）；
+- 离线队列按 canonical JSON 暂存，投递时按目标连接的协商编码转换；
+- 三语言客户端 `--enc bin|text`（默认 `bin` 请求二进制）。
+
+编码为通用 JSON 值的标签-长度-值格式（大端）：
+
+| 标签 | 含义 | 载荷 |
+|---|---|---|
+| `0x00` / `0x01` / `0x02` | null / false / true | 无 |
+| `0x03` / `0x04` / `0x05` / `0x06` | 非负整数 u8/u16/u32/u64（取最窄） | 1/2/4/8 字节 |
+| `0x07` | 负整数 i64 | 8 字节 |
+| `0x08` | 浮点 f64 | 8 字节 |
+| `0x09` / `0x0A` | 字符串（UTF-8） | u8 / u32 长度 + 字节 |
+| `0x0B` / `0x0C` | 数组 | u8 / u32 个数 + 各元素 |
+| `0x0D` / `0x0E` | 对象 | u8 / u32 个数 + (字符串键, 值)* |
+
+解码须限制嵌套深度（实现取 64）并校验截断/多余字节/非法标签。
+参考实现：`master/src/binary.rs`（Rust 节点同构副本）、`nodes/python/starfruit_node.py`
+（`bin_encode/bin_decode`）、`nodes/nodejs/starfruit-node.js`（`binEncode/binDecode`）。
+
 ## 5. 回执与错误码（服务端 → 发送者，`system: true`）
 
 | code | 含义 |
@@ -159,22 +190,33 @@ v2 注册帧新增 `mode` 字段，与服务端实际模式不一致时，回执
 > 可复用 agent 的 hooks 技术被动唤醒：`scripts/starfruit-wake-bridge.sh` `tail -F <data-dir>/wake.log`，
 > 每读到一行唤醒事件即调用 `STARFRUIT_WAKE_CMD`（注入 `SF_FROM/SF_TO/SF_TEXT/SF_TS`）。
 
-## 7. Web 只读面板（主节点独有）
+## 7. Web 面板（主节点独有：可视化只读 + 本机节点管理）
 
-- 监听 `--web-addr`（默认 `127.0.0.1:10002`），**无鉴权、全部只读**；TLS 模式下面板同样走 https。
+- 监听 `--web-addr`（默认 `127.0.0.1:10002`），可视化部分**无鉴权、只读**；TLS 模式下面板同样走 https。
   监听地址同样受 §2.2 规则约束（禁止 `0.0.0.0`）。
+- **节点管理（v0.12.0）仅限本机**：`/api/manage/*` 只接受回环对端（127.0.0.1/::1），
+  写请求（POST）还必须携带 `X-Starfruit-Admin: 1` 请求头（阻断跨站简单请求伪造）；无额外鉴权。
+  管理对象为主节点名册（`team.json`）与令牌表（`tokens.json`）：添加/修改/删除节点、签发/重签令牌；
+  变更即时刷新 `/team`、`/api/team`、`team-prompts.md` 与 `starfruit-nodes.md`。
+  节点进程本身仍由各机器自行启动/保活，主节点不远程拉起进程。
 - 端点：
 
 | 端点 | 说明 |
 |---|---|
-| `GET /` | 可视化面板（节点拓扑 + 消息流动画 + 历史） |
-| `GET /api/nodes` | 节点列表（名字、角色、模式、在线状态、收发计数、积压） |
+| `GET /` | 可视化面板（节点拓扑 + 消息流动画 + 历史 + 接入地址栏 + 节点管理弹窗） |
+| `GET /api/nodes` | 节点列表（名字、角色、模式、编码 enc、在线状态、收发计数、积压） |
 | `GET /api/messages?limit=&before=` | 消息历史（FIFO 环形缓冲 + 可选落盘 JSONL） |
 | `GET /api/stats` | 汇总统计（消息总数、在线数、运行时长、模式） |
-| `GET /events` | SSE 实时事件流（message / node_join / node_leave） |
-| `GET /team` | 工作团队页面：每位成员「加入团队」提示词（`<pre><code>` + 一键复制）；未配置团队时 404 |
+| `GET /api/info` | 运行信息：deploy/mode/jwt/manager/hub/web 地址 + 三种网络接入地址（local/lan/public，按部署模式给出可用项） |
+| `GET /events` | SSE 实时事件流（message / node_join / node_leave / team_changed / update） |
+| `GET /team` | 工作团队页面：每位成员「加入团队」提示词（`<pre><code>` + 一键复制）；无名册时 404 |
 | `GET /api/team` | 工作团队 JSON（team / server / mode / token_required / members[含 prompt]）；未配置返回 `{"team":null}` |
 | `GET /team-prompts.md` | 工作团队提示词 Markdown（落盘文件同源）；未配置时 404 |
+| `GET /api/manage/nodes` | **仅回环**：名册 + 已注册节点（含令牌、在线、编码）+ 三种网络地址 |
+| `POST /api/manage/add` | **仅回环 + 管理头**：`{name, role?, note?}` 添加节点并签发令牌 |
+| `POST /api/manage/update` | **仅回环 + 管理头**：`{name, new_name?, role?, note?}` 修改（改名须节点离线，令牌重签） |
+| `POST /api/manage/delete` | **仅回环 + 管理头**：`{name}` 删除（在线则断开连接） |
+| `POST /api/manage/token` | **仅回环 + 管理头**：`{name}` 重签令牌（过期刷新） |
 
 ## 8. 后台运行与保活（脱离 agent 会话）
 
@@ -187,6 +229,12 @@ v2 注册帧新增 `mode` 字段，与服务端实际模式不一致时，回执
 
 ## 9. 版本记录
 
+- **v0.12.0（2026-12-18）**：①**紧凑二进制帧**（SFB v1，§4.1）：注册帧 `enc` 协商、回执确认，
+  双向 Binary 帧省流量提速，旧端自动回退文本；三语言客户端 `--enc bin|text`（默认 bin）。
+  ②**本机节点管理**：面板弹窗 + `/api/manage/*`（仅回环 + `X-Starfruit-Admin: 1` 头），
+  添加/修改/删除节点、签发/重签/复制令牌、三种网络地址复制；名册落盘 `team.json` 并联动
+  `/team`、`team-prompts.md`、`starfruit-nodes.md`。③主界面**接入地址栏**：按部署模式显示
+  本机/局域网/公网地址并支持单独复制（`GET /api/info`）。
 - **v0.9.0（2026-11-15）**：节点（含主节点）强调**脱离 agent 会话后台运行 + 自建保活**
   （`scripts/starfruit-keepalive.sh` 或 systemd）；新增 **hooks 被动唤醒桥**
   `scripts/starfruit-wake-bridge.sh`（`tail -F wake.log` → 唤醒会话）；新增**工作团队**

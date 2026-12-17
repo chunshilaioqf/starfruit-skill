@@ -30,7 +30,7 @@ import urllib.request
 RECV_MAX = 2 * 1024 * 1024
 BACKOFF = [2, 4, 8, 16, 30]
 
-CURRENT_VERSION = "0.10.0"
+CURRENT_VERSION = "0.12.0"
 REPO_URL = "https://github.com/chunshilaioqf/starfruit-skill"
 CHANGELOG_URL = "https://raw.githubusercontent.com/chunshilaioqf/starfruit-skill/main/CHANGELOG.md"
 UPDATE_CHECK_INTERVAL_MS = 7 * 86400 * 1000
@@ -90,6 +90,145 @@ def check_update_weekly(data_dir):
     if latest and version_newer(latest, CURRENT_VERSION):
         log(f"发现新版本 {latest}（当前 {CURRENT_VERSION}）：请提醒用户更新 —— "
             f"{REPO_URL}（scripts/starfruit-update.sh，含数据迁移检查）")
+
+
+# ─────────────────────────── 紧凑二进制 JSON 编码（SFB v1，与主节点/Rust/Node.js 一致） ───────────────────────────
+
+def bin_encode(obj):
+    out = bytearray()
+    _enc(obj, out)
+    return bytes(out)
+
+
+def _enc_str(s, out):
+    b = s.encode("utf-8")
+    if len(b) < 256:
+        out += bytes([0x09, len(b)])
+    else:
+        out += bytes([0x0A]) + struct.pack(">I", len(b))
+    out += b
+
+
+def _enc(v, out):
+    if v is None:
+        out.append(0x00)
+    elif v is True:
+        out.append(0x02)
+    elif v is False:
+        out.append(0x01)
+    elif isinstance(v, int):
+        if v >= 0:
+            if v <= 0xFF:
+                out += bytes([0x03, v])
+            elif v <= 0xFFFF:
+                out += bytes([0x04]) + struct.pack(">H", v)
+            elif v <= 0xFFFFFFFF:
+                out += bytes([0x05]) + struct.pack(">I", v)
+            else:
+                out += bytes([0x06]) + struct.pack(">Q", v)
+        else:
+            out += bytes([0x07]) + struct.pack(">q", v)
+    elif isinstance(v, float):
+        out += bytes([0x08]) + struct.pack(">d", v)
+    elif isinstance(v, str):
+        _enc_str(v, out)
+    elif isinstance(v, (list, tuple)):
+        if len(v) < 256:
+            out += bytes([0x0B, len(v)])
+        else:
+            out += bytes([0x0C]) + struct.pack(">I", len(v))
+        for item in v:
+            _enc(item, out)
+    elif isinstance(v, dict):
+        if len(v) < 256:
+            out += bytes([0x0D, len(v)])
+        else:
+            out += bytes([0x0E]) + struct.pack(">I", len(v))
+        for k, val in v.items():
+            _enc_str(str(k), out)
+            _enc(val, out)
+    else:
+        raise ValueError(f"不支持的二进制编码类型: {type(v)}")
+
+
+def bin_decode(data):
+    v, pos = _dec(data, 0, 0)
+    if pos != len(data):
+        raise ValueError("二进制帧末尾有多余字节")
+    return v
+
+
+def _dec(data, pos, depth):
+    if depth > 64:
+        raise ValueError("二进制帧嵌套过深")
+    if pos >= len(data):
+        raise ValueError("二进制帧截断")
+    tag = data[pos]
+    pos += 1
+    if tag == 0x00:
+        return None, pos
+    if tag == 0x01:
+        return False, pos
+    if tag == 0x02:
+        return True, pos
+    if tag in (0x03, 0x04, 0x05, 0x06, 0x07, 0x08):
+        n = {0x03: 1, 0x04: 2, 0x05: 4, 0x06: 8, 0x07: 8, 0x08: 8}[tag]
+        if pos + n > len(data):
+            raise ValueError("二进制帧截断")
+        b = data[pos:pos + n]
+        pos += n
+        if tag == 0x03:
+            return b[0], pos
+        if tag == 0x04:
+            return struct.unpack(">H", b)[0], pos
+        if tag == 0x05:
+            return struct.unpack(">I", b)[0], pos
+        if tag == 0x06:
+            return struct.unpack(">Q", b)[0], pos
+        if tag == 0x07:
+            return struct.unpack(">q", b)[0], pos
+        return struct.unpack(">d", b)[0], pos
+    if tag in (0x09, 0x0A):
+        if tag == 0x09:
+            if pos >= len(data):
+                raise ValueError("二进制帧截断")
+            n = data[pos]
+            pos += 1
+        else:
+            if pos + 4 > len(data):
+                raise ValueError("二进制帧截断")
+            n = struct.unpack(">I", data[pos:pos + 4])[0]
+            pos += 4
+        if pos + n > len(data):
+            raise ValueError("二进制帧截断")
+        return data[pos:pos + n].decode("utf-8"), pos + n
+    if tag in (0x0B, 0x0C, 0x0D, 0x0E):
+        wide = tag in (0x0C, 0x0E)
+        if wide:
+            if pos + 4 > len(data):
+                raise ValueError("二进制帧截断")
+            n = struct.unpack(">I", data[pos:pos + 4])[0]
+            pos += 4
+        else:
+            if pos >= len(data):
+                raise ValueError("二进制帧截断")
+            n = data[pos]
+            pos += 1
+        if tag in (0x0B, 0x0C):
+            arr = []
+            for _ in range(n):
+                v, pos = _dec(data, pos, depth + 1)
+                arr.append(v)
+            return arr, pos
+        obj = {}
+        for _ in range(n):
+            k, pos = _dec(data, pos, depth + 1)
+            if not isinstance(k, str):
+                raise ValueError("二进制帧对象键不是字符串")
+            v, pos = _dec(data, pos, depth + 1)
+            obj[k] = v
+        return obj, pos
+    raise ValueError(f"未知二进制标签 0x{tag:02x}")
 
 
 # ─────────────────────────── WebSocket 客户端（RFC6455 最小实现） ───────────────────────────
@@ -179,12 +318,16 @@ class WsClient:
     def send_text(self, text):
         self._send_frame(0x1, text.encode("utf-8"))
 
+    def send_binary(self, payload):
+        self._send_frame(0x2, payload)
+
     def ping(self):
         self._send_frame(0x9, b"ping")
 
-    def recv_text(self):
-        """收一条文本帧（自动处理 ping/pong/close 与分片）。"""
+    def recv_frame(self):
+        """收一条数据帧（自动处理 ping/pong/close 与分片）；返回 (是否二进制, 载荷字节)。"""
         parts = []
+        first_op = None
         while True:
             h = self._recv_exact(2)
             fin_op = h[0]
@@ -208,9 +351,11 @@ class WsClient:
                 continue
             if opcode == 0xA:  # pong
                 continue
+            if opcode in (0x1, 0x2) and first_op is None:
+                first_op = opcode
             parts.append(payload)
             if fin:
-                return b"".join(parts).decode("utf-8", "replace")
+                return first_op == 0x2, b"".join(parts)
 
     def close(self):
         try:
@@ -234,6 +379,8 @@ class Node:
         self.wake_log = os.path.join(self.data_dir, "wake.log")
         self.ws = None
         self.send_lock = threading.Lock()
+        self.use_bin = False
+        self.registered = threading.Event()
 
     # —— wake 唤醒钩子（agent 对接口子） ——
     def trigger_wake(self, v):
@@ -276,9 +423,11 @@ class Node:
         return [ln for ln in lines if ln.strip()]
 
     def send_json(self, obj):
-        text = json.dumps(obj, ensure_ascii=False)
         with self.send_lock:
-            self.ws.send_text(text)
+            if self.use_bin:
+                self.ws.send_binary(bin_encode(obj))
+            else:
+                self.ws.send_text(json.dumps(obj, ensure_ascii=False))
 
     # —— 连接与主循环 ——
     def run_forever(self):
@@ -307,16 +456,23 @@ class Node:
         check_update_weekly(self.data_dir)
         self.ws = WsClient(host, port, "/", tls=tls, ca_cert=self.args.ca_cert)
 
-        self.send_json({
+        self.use_bin = False
+        self.registered.clear()
+        reg = {
             "action": "register", "from": self.name,
             "role": self.args.role, "mode": self.mode, "ver": 2,
             "token": self.args.token or "",
-        })
+        }
+        if self.args.enc == "bin":
+            reg["enc"] = "bin"
+        self.send_json(reg)
 
-        # outbox 轮询线程
+        # outbox 轮询线程（注册回执到达后才发，按协商编码发送）
         stop = threading.Event()
 
         def outbox_loop():
+            while not stop.is_set() and not self.registered.wait(0.5):
+                pass
             while not stop.is_set():
                 for line in self.drain_outbox():
                     line = line.strip()
@@ -344,27 +500,40 @@ class Node:
             while True:
                 self.ws.sock.settimeout(20)
                 try:
-                    text = self.ws.recv_text()
+                    is_bin, payload = self.ws.recv_frame()
                 except socket.timeout:
                     if time.time() - last_ping > 25:
                         self.ws.ping()
                         last_ping = time.time()
                     continue
                 self.ws.sock.settimeout(None)
-                self.on_frame(text)
+                self.on_frame(is_bin, payload)
         finally:
             stop.set()
             self.ws.close()
 
-    def on_frame(self, text):
-        try:
-            v = json.loads(text)
-        except json.JSONDecodeError:
-            log(f"收到非 JSON 帧: {text[:80]}")
-            return
+    def on_frame(self, is_bin, payload):
+        if is_bin:
+            try:
+                v = bin_decode(payload)
+            except (ValueError, UnicodeDecodeError) as e:
+                log(f"二进制帧解析失败: {e}")
+                return
+            text = json.dumps(v, ensure_ascii=False)
+        else:
+            text = payload.decode("utf-8", "replace")
+            try:
+                v = json.loads(text)
+            except json.JSONDecodeError:
+                log(f"收到非 JSON 帧: {text[:80]}")
+                return
 
         if v.get("system"):
             code = v.get("code", "")
+            if code == "registered":
+                self.use_bin = self.args.enc == "bin" and v.get("enc") == "bin"
+                self.registered.set()
+                log(f"注册成功（帧编码 {'bin 二进制' if self.use_bin else 'text 文本'}）")
             if code == "mode_mismatch":
                 log(f"加密模式不匹配（服务端报错）：{v.get('detail')}")
                 sys.exit(2)
@@ -412,6 +581,8 @@ def main():
     ap.add_argument("--role", default="worker", help="角色标签（默认 worker）")
     ap.add_argument("--mode", default="plain", choices=["plain", "tls"],
                     help="加密模式，必须与主节点一致（默认 plain）")
+    ap.add_argument("--enc", default="bin", choices=["bin", "text"],
+                    help="帧编码（默认 bin：协商二进制帧省流量；旧主节点自动回退 text）")
     ap.add_argument("--token", default=None,
                     help="JWT 令牌（主节点 --issue-token <本节点名> 签发；公网模式必填）")
     ap.add_argument("--data-dir", default=None,

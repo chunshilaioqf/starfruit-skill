@@ -5,7 +5,10 @@
 //! - 注册（含 mode 声明；加密方式不对时服务端会向本节点报错）
 //! - 收消息 → inbox.jsonl；type=wake → 唤醒钩子（wake-cmd / wake-url / wake.log）
 //! - outbox.jsonl 追加式发消息（每行 {"to","type","text"}）
+//! - --enc bin|text 帧编码（默认 bin：注册协商紧凑二进制帧，旧主节点自动回退文本）
 //! - --daemon 后台运行（脱离终端，pidfile + 日志）
+
+mod binary;
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -31,6 +34,7 @@ const HELP: &str = r#"starfruit 子节点（Rust 版）
   --name <name>      节点名（全网唯一，必填；重名在线连接会被拒绝 name_conflict）
   --role <role>      角色标签（默认 worker）
   --mode plain|tls   加密模式，必须与主节点一致（默认 plain）
+  --enc bin|text     帧编码（默认 bin：协商二进制帧省流量；旧主节点自动回退 text）
   --token <jwt>      JWT 令牌（主节点 --issue-token <本节点名> 签发；公网模式必填）
   --data-dir <dir>   运行数据目录（默认 ~/.starfruit/nodes/<name>）
   --wake-cmd <sh>    wake 唤醒钩子：shell 命令（SF_FROM/SF_TO/SF_TEXT/SF_TS）
@@ -45,6 +49,7 @@ struct Cfg {
     name: String,
     role: String,
     mode: String,
+    enc: String,
     token: Option<String>,
     data_dir: PathBuf,
     wake_cmd: Option<String>,
@@ -61,6 +66,7 @@ fn parse_args() -> Cfg {
         name: String::new(),
         role: "worker".into(),
         mode: "plain".into(),
+        enc: "bin".into(),
         token: None,
         data_dir: PathBuf::from("starfruit-data"),
         wake_cmd: None,
@@ -79,6 +85,7 @@ fn parse_args() -> Cfg {
             "--name" => cfg.name = val("--name"),
             "--role" => cfg.role = val("--role"),
             "--mode" => cfg.mode = val("--mode"),
+            "--enc" => cfg.enc = val("--enc"),
             "--token" => cfg.token = Some(val("--token")),
             "--data-dir" => {
                 cfg.data_dir = PathBuf::from(val("--data-dir"));
@@ -102,6 +109,9 @@ fn parse_args() -> Cfg {
     }
     if cfg.mode != "plain" && cfg.mode != "tls" {
         panic!("--mode 只能是 plain|tls");
+    }
+    if cfg.enc != "bin" && cfg.enc != "text" {
+        panic!("--enc 只能是 bin|text");
     }
     if !cfg.data_dir_explicit {
         cfg.data_dir = user_data_root().join("nodes").join(&cfg.name);
@@ -431,11 +441,14 @@ where
 {
     let (mut sink, mut incoming) = ws.split();
 
-    // 注册（v2：声明 mode + 可选 JWT 令牌）。
+    // 注册（v2：声明 mode + 可选 JWT 令牌；v0.12.0：enc=bin 请求二进制帧）。
     let mut reg = serde_json::json!({
         "action": "register", "from": cfg.name,
         "role": cfg.role, "mode": cfg.mode, "ver": 2,
     });
+    if cfg.enc == "bin" {
+        reg["enc"] = Value::from("bin");
+    }
     if let Some(token) = &cfg.token {
         reg["token"] = Value::from(token.as_str());
     }
@@ -447,10 +460,22 @@ where
     let inbox_path = cfg.data_dir.join(format!("{}.inbox.jsonl", cfg.name));
     let outbox_path = cfg.data_dir.join(format!("{}.outbox.jsonl", cfg.name));
 
+    // 注册回执到达后才开始发 outbox（协商结果 Some(bin)；None=尚未注册）。
+    let (ready_tx, mut ready_rx) = tokio::sync::watch::channel(None::<bool>);
+    let want_bin = cfg.enc == "bin";
+
     // outbox 轮询。
     let tx_clone = tx.clone();
     let name = cfg.name.clone();
     let outbox_task = tokio::spawn(async move {
+        let bin = loop {
+            if let Some(b) = *ready_rx.borrow() {
+                break b;
+            }
+            if ready_rx.changed().await.is_err() {
+                return;
+            }
+        };
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
         loop {
             tick.tick().await;
@@ -471,7 +496,12 @@ where
                     Value::from(v.get("type").and_then(|t| t.as_str()).unwrap_or("chat"));
                 v["ts"] = Value::from(v.get("ts").and_then(|t| t.as_str()).unwrap_or(""));
                 v["text"] = Value::from(v.get("text").and_then(|t| t.as_str()).unwrap_or(""));
-                let _ = tx_clone.send(Message::text(v.to_string()));
+                let msg = if bin {
+                    Message::Binary(binary::encode(&v))
+                } else {
+                    Message::text(v.to_string())
+                };
+                let _ = tx_clone.send(msg);
             }
         }
     });
@@ -485,7 +515,7 @@ where
         }
     });
 
-    // 读循环（周期 ping 保活）。
+    // 读循环（周期 ping 保活；文本/二进制帧均接受）。
     let mut ping = tokio::time::interval(std::time::Duration::from_secs(30));
     ping.tick().await; // 首个 tick 立即完成，跳过
     let result: Result<(), String> = loop {
@@ -499,8 +529,18 @@ where
                     Some(Err(e)) => break Err(format!("读取失败: {e}")),
                     Some(Ok(Message::Close(_))) => break Err("服务端关闭连接".into()),
                     Some(Ok(Message::Text(text))) => {
-                        if let Some(err) = on_frame(cfg, &inbox_path, &text) {
+                        if let Some(err) = on_frame(cfg, &inbox_path, &text, &ready_tx, want_bin) {
                             break Err(err);
+                        }
+                    }
+                    Some(Ok(Message::Binary(buf))) => {
+                        match binary::decode(&buf) {
+                            Ok(v) => {
+                                if let Some(err) = on_frame(cfg, &inbox_path, &v.to_string(), &ready_tx, want_bin) {
+                                    break Err(err);
+                                }
+                            }
+                            Err(e) => log(&format!("二进制帧解析失败: {e}")),
                         }
                     }
                     _ => {}
@@ -578,8 +618,14 @@ fn map_ws_err(e: tokio_tungstenite::tungstenite::Error) -> String {
     }
 }
 
-/// 处理一帧；返回 `Some(err)` 表示应终止连接（致命）。
-fn on_frame(cfg: &Cfg, inbox_path: &std::path::Path, text: &str) -> Option<String> {
+/// 处理一帧（已还原为 JSON 文本）；返回 `Some(err)` 表示应终止连接（致命）。
+fn on_frame(
+    cfg: &Cfg,
+    inbox_path: &std::path::Path,
+    text: &str,
+    ready_tx: &tokio::sync::watch::Sender<Option<bool>>,
+    want_bin: bool,
+) -> Option<String> {
     let v: Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(_) => {
@@ -589,6 +635,14 @@ fn on_frame(cfg: &Cfg, inbox_path: &std::path::Path, text: &str) -> Option<Strin
     };
     if v.get("system").and_then(|s| s.as_bool()).unwrap_or(false) {
         let code = v.get("code").and_then(|c| c.as_str()).unwrap_or("");
+        if code == "registered" {
+            let bin = want_bin && v.get("enc").and_then(|e| e.as_str()) == Some("bin");
+            let _ = ready_tx.send(Some(bin));
+            log(&format!(
+                "注册成功（帧编码 {}）",
+                if bin { "bin 二进制" } else { "text 文本" }
+            ));
+        }
         if code == "mode_mismatch" {
             log(&format!(
                 "加密模式不匹配（服务端报错）：{}",

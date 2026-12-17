@@ -13,13 +13,24 @@
       legendOffline: "离线", legendFlow: "消息流动", topoHint: "点击节点查看最近消息",
       from: "从", type: "类型", contains: "包含", all: "全部", filterPh: "过滤文本…",
       loadMore: "加载更早", thTime: "时间", thFrom: "发送方", thTo: "接收方", thType: "类型",
-      thStatus: "状态", thContent: "内容", foot: "无鉴权 · 全部只读",
+      thStatus: "状态", thContent: "内容",
       connecting: "连接中…", live: "实时连接", reconnecting: "重连中…",
       tls: "TLS 加密", plain: "plain 明文", recv: "收", sent: "发", backlog: "积压",
       colorMono: "单色配色", colorMulti: "多彩配色", noMessages: "暂无",
       recentMsgs: "最近 5 条消息", loaded: "已加载", current: "当前筛选", items: "条",
       nodesUnit: "个", updateFound: "发现新版本", currentVer: "当前",
       viewRepo: "前往仓库", updateHint: "运行 scripts/starfruit-update.sh 更新（含数据迁移检查）",
+      manage: "节点管理", manageHint: "仅限本机（127.0.0.1）操作 · 名册与令牌落盘主节点数据目录 · 节点进程仍由各机器自行启动",
+      connAddr: "接入地址（按部署模式）", addNode: "添加节点", nodeRoster: "节点名册",
+      add: "添加", namePh: "节点名（全网唯一）", rolePh: "角色（默认 worker）", notePh: "备注（可选）",
+      thName: "节点", thRole: "角色", thOnline: "状态", thEnc: "编码", thToken: "令牌", thActions: "操作",
+      local: "本机", lan: "局域网", public: "公网", copy: "复制", copied: "已复制",
+      copyToken: "复制令牌", reissue: "重签", edit: "修改", del: "删除", save: "保存", cancel: "取消",
+      online: "在线", offline: "离线", noToken: "无令牌", jwtOff: "JWT 未启用（令牌可选携带）",
+      confirmDel: "确认删除节点", added: "已添加", updated: "已修改", deleted: "已删除", reissued: "已重签令牌",
+      noAddr: "当前部署模式暂无可用接入地址", encBin: "二进制", encText: "文本",
+      roBadge: "管理限本机",
+      foot: "可视化只读 · 节点管理仅限本机",
     },
     en: {
       subtitle: "Multi-node WS collaboration panel", mode: "Mode", online: "Online", msgs: "Messages",
@@ -28,13 +39,24 @@
       legendOffline: "offline", legendFlow: "message flow", topoHint: "click a node for recent messages",
       from: "From", type: "Type", contains: "Contains", all: "All", filterPh: "filter text…",
       loadMore: "Load older", thTime: "Time", thFrom: "From", thTo: "To", thType: "Type",
-      thStatus: "Status", thContent: "Content", foot: "no auth · read-only",
+      thStatus: "Status", thContent: "Content",
       connecting: "Connecting…", live: "Live", reconnecting: "Reconnecting…",
       tls: "TLS encrypted", plain: "plain text", recv: "in", sent: "out", backlog: "queued",
       colorMono: "Mono color", colorMulti: "Multi color", noMessages: "None yet",
       recentMsgs: "Last 5 messages", loaded: "Loaded", current: "filtered", items: "",
       nodesUnit: "", updateFound: "New version available", currentVer: "current",
       viewRepo: "Open repository", updateHint: "run scripts/starfruit-update.sh (with data migration check)",
+      manage: "Nodes", manageHint: "Localhost (127.0.0.1) only · roster & tokens persist in master data dir · node processes still run on their own machines",
+      connAddr: "Join addresses (by deploy mode)", addNode: "Add node", nodeRoster: "Node roster",
+      add: "Add", namePh: "node name (unique)", rolePh: "role (default worker)", notePh: "note (optional)",
+      thName: "Node", thRole: "Role", thOnline: "State", thEnc: "Enc", thToken: "Token", thActions: "Actions",
+      local: "Local", lan: "LAN", public: "Public", copy: "Copy", copied: "Copied",
+      copyToken: "Copy token", reissue: "Reissue", edit: "Edit", del: "Delete", save: "Save", cancel: "Cancel",
+      online: "online", offline: "offline", noToken: "no token", jwtOff: "JWT disabled (token optional)",
+      confirmDel: "Delete node", added: "Added", updated: "Updated", deleted: "Deleted", reissued: "Token reissued",
+      noAddr: "No join address available for this deploy mode", encBin: "binary", encText: "text",
+      roBadge: "LOCAL ADMIN",
+      foot: "read-only visuals · node admin localhost-only",
     },
   };
   let lang = localStorage.getItem("sf-lang") === "en" ? "en" : "zh";
@@ -47,6 +69,8 @@
     $("lang-label").textContent = lang === "zh" ? "EN" : "中文";
     $("color-btn").textContent = state.colorMode === "mono" ? t("colorMulti") : t("colorMono");
     renderNodes(); renderFeed(); renderHistory(); refreshStatsText(); updateLiveText();
+    renderAddrBar();
+    if (!$("manage-mask").hidden && state.manage) renderManage();
   }
 
   // ─────────────────────────── 全局状态 ───────────────────────────
@@ -60,6 +84,9 @@
     mode: "plain",
     colorMode: localStorage.getItem("sf-color") === "multi" ? "multi" : "mono",
     sseOn: false,
+    info: null,
+    manage: null,
+    editing: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -141,8 +168,9 @@
       try { ev = JSON.parse(e.data); } catch { return; }
       if (ev.ev === "message") onMessage(ev.data);
       else if (ev.ev === "node_join" || ev.ev === "node_leave") {
-        refreshNodes();
-        refreshStats();
+        refreshNodes().catch(() => {});
+        refreshStats().catch(() => {});
+        if (!$("manage-mask").hidden) refreshManage().catch(() => {});
         const now = performance.now();
         if (ev.ev === "node_join") {
           topo.hubBlinkUntil = now + 10000;   // 新节点上线：HUB 闪烁 10s
@@ -151,7 +179,10 @@
           topo.hubJitterUntil = now + 10000;  // 节点离线：HUB 红色剧烈跳动 10s
         }
       } else if (ev.ev === "update") {
-        refreshStats();
+        refreshStats().catch(() => {});
+      } else if (ev.ev === "team_changed") {
+        refreshNodes().catch(() => {});
+        if (!$("manage-mask").hidden) refreshManage().catch(() => {});
       }
     };
   }
@@ -185,7 +216,7 @@
     if (dst === "all") {
       for (const name of state.nodes.keys()) if (name !== src) topo.activity.set(name, now);
     }
-    refreshStats();
+    refreshStats().catch(() => {});
   }
 
   // ─────────────────────────── 渲染：节点列表 ───────────────────────────
@@ -294,6 +325,191 @@
     else renderHistory();
   }
   function closeHistory() { $("history-mask").hidden = true; }
+
+  // ─────────────────────────── 接入地址栏（按部署模式） ───────────────────────────
+  async function fetchInfo() {
+    try {
+      state.info = await fetchJSON("/api/info");
+    } catch { return; }
+    renderAddrBar();
+    if (!$("manage-mask").hidden) renderManageAddrs();
+  }
+
+  function addrEntries() {
+    const a = (state.info && state.info.addresses) || {};
+    return [["local", a.local], ["lan", a.lan], ["public", a.public]].filter(([, v]) => v);
+  }
+
+  function addrChip(kind, url) {
+    const div = document.createElement("div");
+    div.className = `addr-chip addr-${kind}`;
+    div.innerHTML = `<span class="addr-label">${t(kind)}</span>
+      <code class="addr-url" title="${esc(url)}">${esc(url)}</code>`;
+    const btn = document.createElement("button");
+    btn.className = "mini-btn";
+    btn.type = "button";
+    btn.textContent = t("copy");
+    btn.addEventListener("click", () => copyText(url, btn));
+    div.appendChild(btn);
+    return div;
+  }
+
+  function renderAddrBar() {
+    const bar = $("addr-bar");
+    bar.innerHTML = "";
+    const entries = addrEntries();
+    if (!entries.length) { bar.hidden = true; return; }
+    bar.hidden = false;
+    for (const [kind, url] of entries) bar.appendChild(addrChip(kind, url));
+  }
+
+  async function copyText(text, btn) {
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try { ok = document.execCommand("copy"); } catch { ok = false; }
+      ta.remove();
+    }
+    if (btn) {
+      const old = btn.textContent;
+      btn.textContent = ok ? t("copied") : "✕";
+      setTimeout(() => { btn.textContent = old; }, 1200);
+    }
+  }
+
+  // ─────────────────────────── 节点管理弹窗（本机写操作） ───────────────────────────
+  async function apiManage(op, body) {
+    const r = await fetch(`/api/manage/${op}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Starfruit-Admin": "1" },
+      body: JSON.stringify(body || {}),
+    });
+    return r.json();
+  }
+
+  function manageMsg(text, isErr) {
+    const el = $("manage-msg");
+    el.hidden = !text;
+    el.textContent = text || "";
+    el.className = "manage-msg" + (isErr ? " err" : "");
+    if (text && !isErr) setTimeout(() => { el.hidden = true; }, 3000);
+  }
+
+  async function refreshManage() {
+    const r = await fetchJSON("/api/manage/nodes");
+    state.manage = r.data || r;
+    renderManage();
+  }
+
+  function openManage() {
+    $("manage-mask").hidden = false;
+    state.editing = null;
+    refreshManage().catch(() => manageMsg("加载失败", true));
+    renderManageAddrs();
+  }
+  function closeManage() { $("manage-mask").hidden = true; state.editing = null; }
+
+  function renderManageAddrs() {
+    const box = $("manage-addrs");
+    box.innerHTML = "";
+    const entries = addrEntries();
+    if (!entries.length) {
+      box.innerHTML = `<p class="hint">${t("noAddr")}</p>`;
+      return;
+    }
+    for (const [kind, url] of entries) box.appendChild(addrChip(kind, url));
+    if (state.manage && !state.manage.jwt) {
+      const p = document.createElement("p");
+      p.className = "hint";
+      p.textContent = t("jwtOff");
+      box.appendChild(p);
+    }
+  }
+
+  function renderManage() {
+    const data = state.manage;
+    if (!data) return;
+    renderManageAddrs();
+    const body = $("manage-body");
+    body.innerHTML = "";
+    for (const n of data.nodes || []) {
+      const tr = document.createElement("tr");
+      if (state.editing === n.name) {
+        tr.innerHTML = `
+          <td><input class="edit-inp" id="ed-name" maxlength="64" value="${esc(n.name)}"></td>
+          <td><input class="edit-inp" id="ed-role" maxlength="32" value="${esc(n.role)}"></td>
+          <td colspan="3"><input class="edit-inp wide" id="ed-note" maxlength="120" value="${esc(n.note || "")}" placeholder="${t("notePh")}"></td>
+          <td class="ops">
+            <button class="mini-btn" id="ed-save">${t("save")}</button>
+            <button class="mini-btn" id="ed-cancel">${t("cancel")}</button>
+          </td>`;
+        body.appendChild(tr);
+        $("ed-save").addEventListener("click", async () => {
+          const r = await apiManage("update", {
+            name: n.name,
+            new_name: $("ed-name").value.trim(),
+            role: $("ed-role").value.trim(),
+            note: $("ed-note").value.trim(),
+          });
+          if (r.ok) {
+            state.editing = null;
+            manageMsg(`${t("updated")} ${r.data.name}`);
+            refreshManage(); refreshNodes();
+          } else manageMsg(r.error, true);
+        });
+        $("ed-cancel").addEventListener("click", () => { state.editing = null; renderManage(); });
+        continue;
+      }
+      const token = n.token || "";
+      const tokCell = token
+        ? `<code class="tok" title="${esc(token)}">${esc(token.slice(0, 18))}…</code>`
+        : `<span class="hint">${t("noToken")}</span>`;
+      tr.innerHTML = `
+        <td><b>${esc(n.name)}</b>${n.managed ? "" : ' <span class="hint">(auto)</span>'}</td>
+        <td>${esc(n.role)}</td>
+        <td><span class="status-tag ${n.online ? "sent" : ""}">${n.online ? t("online") : t("offline")}</span></td>
+        <td><span class="type-badge ${n.enc === "bin" ? "task" : "chat"}">${n.enc === "bin" ? t("encBin") : t("encText")}</span></td>
+        <td class="tok-cell">${tokCell}</td>
+        <td class="ops">
+          ${token ? `<button class="mini-btn" data-act="copy-token">${t("copyToken")}</button>` : ""}
+          ${n.managed ? `<button class="mini-btn" data-act="reissue">${t("reissue")}</button>
+          <button class="mini-btn" data-act="edit">${t("edit")}</button>
+          <button class="mini-btn danger" data-act="del">${t("del")}</button>` : ""}
+        </td>`;
+      tr.querySelectorAll("[data-act]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const act = btn.dataset.act;
+          if (act === "copy-token") { copyText(token, btn); return; }
+          if (act === "edit") { state.editing = n.name; renderManage(); return; }
+          if (act === "del") {
+            if (!confirm(`${t("confirmDel")} ${n.name} ?`)) return;
+            const r = await apiManage("delete", { name: n.name });
+            if (r.ok) {
+              manageMsg(`${t("deleted")} ${n.name}`);
+              refreshManage(); refreshNodes();
+            } else manageMsg(r.error, true);
+            return;
+          }
+          if (act === "reissue") {
+            const r = await apiManage("token", { name: n.name });
+            if (r.ok) {
+              manageMsg(`${t("reissued")} ${n.name}`);
+              refreshManage();
+            } else manageMsg(r.error, true);
+          }
+        });
+      });
+      body.appendChild(tr);
+    }
+  }
 
   // ─────────────────────────── 拓扑画布 ───────────────────────────
   const canvas = $("topo");
@@ -732,8 +948,28 @@
   $("history-mask").addEventListener("click", (e) => {
     if (e.target === $("history-mask")) closeHistory();
   });
+  $("manage-btn").addEventListener("click", openManage);
+  $("manage-close").addEventListener("click", closeManage);
+  $("manage-mask").addEventListener("click", (e) => {
+    if (e.target === $("manage-mask")) closeManage();
+  });
+  $("add-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const r = await apiManage("add", {
+      name: $("add-name").value.trim(),
+      role: $("add-role").value.trim(),
+      note: $("add-note").value.trim(),
+    });
+    if (r.ok) {
+      manageMsg(`${t("added")} ${r.data.name} · ${t("thToken")}: ${r.data.token}`);
+      $("add-name").value = "";
+      $("add-role").value = "";
+      $("add-note").value = "";
+      refreshManage(); refreshNodes();
+    } else manageMsg(r.error, true);
+  });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") { closeHistory(); closePopup(); }
+    if (e.key === "Escape") { closeHistory(); closePopup(); closeManage(); }
   });
 
   $("lang-btn").addEventListener("click", () => {
@@ -756,10 +992,11 @@
       if (n.mode === "tls" || n.mode === "plain") state.mode = n.mode;
     }
     await refreshStats();
+    await fetchInfo();
     await fetchHistory(120);
     applyLang();
     connectSSE();
     requestAnimationFrame(draw);
-    setInterval(() => { refreshStats(); refreshNodes(); }, 5000);
+    setInterval(() => { refreshStats().catch(() => {}); refreshNodes().catch(() => {}); }, 5000);
   })();
 })();

@@ -9,7 +9,7 @@
 
 ⭐ **星型拓扑消息枢纽**：**唯一主节点（Rust）+ 多种子节点（Rust / Python / Node.js）**。
 面向局域网多节点协同（一机可跑多节点）、加密/非加密双模式（模式不匹配**向对方报错**）、
-只读 Web 可视化面板（消息流动画）、离线队列、消息历史、wake 唤醒钩子。
+Web 可视化面板（消息流动画 + 本机节点管理）、离线队列、消息历史、wake 唤醒钩子、二进制帧传输（省流量提速）。
 
 - **安装即用**：Rust 组件由用户本地 `cargo build`（不提供二进制）；Python / Node.js 子节点**零第三方依赖**；
 - **后台常驻**：所有节点为脱离 agent 会话的后台进程，wake 钩子留给 agent 对接；
@@ -34,7 +34,7 @@
   - [唤醒钩子](#唤醒钩子agent-对接口子)
   - [后台运行与保活](#后台运行与保活脱离会话)
   - [工作团队（team）](#工作团队team)
-  - [Web 只读面板](#web-只读面板)
+  - [Web 面板](#web-面板)
 - [协议摘要](#协议摘要)
 - [目录结构](#目录结构)
 - [开发与测试](#开发与测试)
@@ -54,7 +54,7 @@
 | **JWT 令牌** | 公网模式强制：主节点签发、子节点注册时携带校验，防未授权接入 |
 | **离线队列** | 定向消息对端不在线时暂存（每对端 200 条 FIFO），对端重连注册后自动补投 |
 | **消息历史** | 内存环形缓冲（默认 5000 条）+ JSONL 落盘（不限量），面板可分页回看 |
-| **只读 Web 面板** | 节点拓扑 + 消息流动画 + 历史与统计；**无鉴权、全只读**，不提供任何写操作 |
+| **Web 面板** | 节点拓扑 + 消息流动画 + 历史与统计（可视化只读）；**本机节点管理**（添加/修改/删除、令牌与三种网络地址复制，仅限 127.0.0.1） |
 | **wake 唤醒钩子** | 收到 `type=wake` 时触发：执行命令 / HTTP 回调 / 写哨兵文件，供 agent 对接 |
 | **hooks 被动唤醒** | 复用 agent 的 hooks 机制被动接收主节点任务：`scripts/starfruit-wake-bridge.sh` 监听 `wake.log` 并唤醒会话继续工作 |
 | **后台守护 + 保活** | `--daemon` 脱离终端，写 pidfile 与日志；`scripts/starfruit-keepalive.sh`（或 systemd）异常退出自动重启 |
@@ -82,14 +82,14 @@ flowchart TB
             QUEUE["离线队列<br/>每对端 200 条 FIFO"]
             HIST["消息历史<br/>环形缓冲 + JSONL 落盘"]
             WAKE["wake 事件分发"]
-            WEB["只读 Web 面板<br/>--web-addr 127.0.0.1:10002<br/>HTTP + SSE"]
+            WEB["Web 面板<br/>--web-addr 127.0.0.1:10002<br/>HTTP + SSE"]
         end
         N1["子节点 worker-a<br/>Rust：starfruit-node"]
         N2["子节点 worker-b<br/>Python：starfruit_node.py"]
         N3["子节点 worker-c<br/>Node.js：starfruit-node.js"]
     end
 
-    BROWSER["浏览器（只读观察）"]
+    BROWSER["浏览器（观察 + 本机管理）"]
 
     N1 -- "ws:// / wss://" --> HUB
     N2 -- "ws:// / wss://" --> HUB
@@ -106,7 +106,7 @@ flowchart TB
 
 | 角色 | 数量 | 职责 |
 |---|---|---|
-| **主节点 manager / hub** | 全网唯一 | 消息路由、离线队列、历史记录、TLS 终端、Web 只读面板、wake 事件分发、内置管理者端点 |
+| **主节点 manager / hub** | 全网唯一 | 消息路由、离线队列、历史记录、TLS 终端、Web 面板（含本机节点管理）、wake 事件分发、内置管理者端点 |
 | **子节点 worker** | 任意 | 连接主节点、注册、领任务/执行/上报；由 agent、脚本或工具以任意语言接入 |
 
 > 节点**名字全网唯一**：同名重连会**顶掉旧连接**（旧连接收到 Close 帧）。
@@ -244,7 +244,7 @@ open http://127.0.0.1:10002     # tls 模式为 https://，自签证书需浏览
 | `--deploy local\|lan\|public` | `local` | 部署模式：本机 / 局域网 / 公网（安全约束见下节） |
 | `--mode plain\|tls` | `plain` | 运行模式：非加密 `ws://` / 加密 `wss://`（`public` 必须 `tls`） |
 | `--hub-addr <addr>` | `127.0.0.1:10001` | WS 消息枢纽监听地址（**禁止 `0.0.0.0`**；端口须 ≥ 10001，占用则自动 +1） |
-| `--web-addr <addr>` | `127.0.0.1:10002` | Web 只读面板监听地址（**禁止 `0.0.0.0`**；端口须 ≥ 10001，占用则自动 +1） |
+| `--web-addr <addr>` | `127.0.0.1:10002` | Web 面板监听地址（**禁止 `0.0.0.0`**；端口须 ≥ 10001，占用则自动 +1） |
 | `--cert <path>` | 自动生成 | TLS 证书 PEM（缺省在 `--data-dir` 生成自签证书） |
 | `--key <path>` | 自动生成 | TLS 私钥 PEM（与 `--cert` 成对提供） |
 | `--data-dir <dir>` | `~/.starfruit/master` | 运行数据目录（日志 / pid / 历史 / wake / jwt-secret / setup.json / tokens.json） |
@@ -458,10 +458,14 @@ python3 nodes/python/starfruit_node.py --name worker-b --mode plain --daemon
 配套接口：`GET /api/team`（JSON，含各成员提示词）、`GET /team-prompts.md`（Markdown 原文）。
 模板亦可参考 `scripts/starfruit-team.example.json`。
 
-### Web 只读面板
+### Web 面板
 
 - 地址：`http://127.0.0.1:10002`（`tls` 模式下为 `https://`）；
-- **无鉴权、全只读**：节点拓扑（canvas 动画）、消息流转、消息历史、统计；
+- **可视化无鉴权、只读**：节点拓扑（canvas 动画）、消息流转、消息历史、统计；
+- **接入地址栏**：按部署模式显示本机 / 局域网 / 公网（Tunnel）接入地址，各自一键复制；
+- **节点管理弹窗**（仅限本机 127.0.0.1，写请求须带 `X-Starfruit-Admin: 1` 头）：
+  添加 / 修改 / 删除节点（名册落盘 `team.json`）、签发与重签 JWT 令牌（一键复制）、
+  三种网络接入地址复制；变更同步刷新 `/team`、`team-prompts.md` 与 `starfruit-nodes.md`；
 - **中英双语**：默认中文，顶栏 `EN/中文` 切换（localStorage 持久化）；
 - **消息历史弹窗**：顶栏实时连接 chip 之后的按钮打开，80vw×80vh（min 640×320），分页/筛选；
 - **拓扑动画**：工作节点旋转齿轮、空闲呼吸灯、消息放大高亮 5s 缓慢回落；HUB 用 SVG logo
@@ -469,7 +473,8 @@ python3 nodes/python/starfruit_node.py --name worker-b --mode plain --daemon
   点击弹出实时流最近 5 条（无则「暂无」）；标题右端单色/多彩切换（多彩=名称哈希 HSL）；
   节点居中旋转首字符（背景反色+75% 白+白辉光）；20% 灰网格背景；
 - **更新横幅 + GitHub 链接**：发现新版本时顶部横幅提醒；页脚含仓库链接与版本号；
-- 主要端点：`GET /`、`GET /api/nodes`、`GET /api/messages?limit=&before=`、`GET /api/stats`、`GET /events`（SSE）；
+- 主要端点：`GET /`、`GET /api/nodes`、`GET /api/messages?limit=&before=`、`GET /api/stats`、`GET /api/info`、`GET /events`（SSE）；
+  本机管理：`GET /api/manage/nodes`、`POST /api/manage/{add,update,delete,token}`；
 - 工作团队（配置 `--team` 后）：`GET /team`（提示词代码区 + 复制按钮）、`GET /api/team`、`GET /team-prompts.md`。
 
 ---
@@ -479,8 +484,9 @@ python3 nodes/python/starfruit_node.py --name worker-b --mode plain --daemon
 详见 [docs/protocol.md](docs/protocol.md)（starfruit 协议 v2）。
 
 - **帧**：JSON 文本 `{"from","to","type","text","ts"}`；`to` 支持 `"all"` 广播（发送者不收自己的广播）；
+  v0.12.0 起可协商**紧凑二进制帧**（注册帧 `enc:"bin"`，回执确认；旧端自动回退文本，完全兼容）；
 - **类型**：`task / status / done / blocked / idle / notice / chat / wake`；
-- **注册**：首帧 `{"action":"register","from":"<name>","role":"worker|manager","mode":"plain|tls","ver":2}`；
+- **注册**：首帧 `{"action":"register","from":"<name>","role":"worker|manager","mode":"plain|tls","ver":2,"enc":"bin|text"}`；
 - **回执**：`registered / sent / queued / queued_delivered / broadcast_ok / no_such_peer / bad_msg / warn / mode_mismatch / unauthorized / name_conflict`；
 - **离线队列**：定向消息对端不在线时暂存（每对端 200 条 FIFO），注册后自动投递；广播不补发。
 

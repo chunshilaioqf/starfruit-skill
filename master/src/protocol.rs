@@ -95,8 +95,30 @@ pub fn sniff(first_byte: u8, server_mode: Mode) -> Sniff {
     }
 }
 
-/// 在线连接注册表：名字 -> 该连接的写通道（名称全网唯一：同名在线注册被拒绝 name_conflict）。
-pub type Peers = Arc<Mutex<std::collections::HashMap<String, mpsc::UnboundedSender<Message>>>>;
+/// 一条在线连接：写通道 + 帧编码（协商 `enc=bin` 后用二进制帧，否则文本 JSON）。
+pub struct Peer {
+    pub tx: mpsc::UnboundedSender<Message>,
+    pub bin: bool,
+}
+
+impl Peer {
+    pub fn same_channel(&self, other: &mpsc::UnboundedSender<Message>) -> bool {
+        self.tx.same_channel(other)
+    }
+
+    /// 按本连接协商的编码发送一帧（canonical JSON 文本 / 二进制编码）。
+    pub fn send_frame(&self, v: &serde_json::Value, text: &str) {
+        let msg = if self.bin {
+            Message::Binary(crate::binary::encode(v))
+        } else {
+            Message::text(text.to_string())
+        };
+        let _ = self.tx.send(msg);
+    }
+}
+
+/// 在线连接注册表：名字 -> 该连接（名称全网唯一：同名在线注册被拒绝 name_conflict）。
+pub type Peers = Arc<Mutex<std::collections::HashMap<String, Peer>>>;
 
 /// 离线消息队列（按目标名共享，跨重连保留；v1.1 语义）。
 pub type SharedBacklog = Arc<Mutex<Backlog>>;
@@ -161,6 +183,8 @@ pub struct NodeMeta {
     pub msgs_in: u64,
     /// 主节点内置的管理者端点（不占用独立连接）。
     pub internal: bool,
+    /// 帧编码：`text`（JSON 文本）/ `bin`（紧凑二进制，v0.12.0 协商）。
+    pub enc: String,
 }
 
 impl NodeMeta {
@@ -173,6 +197,7 @@ impl NodeMeta {
             msgs_out: 0,
             msgs_in: 0,
             internal,
+            enc: "text".to_string(),
         }
     }
 }
@@ -261,17 +286,4 @@ pub fn now_ms() -> u64 {
 /// 系统回执消息 JSON（v1.1 兼容）。
 pub fn sys_json(code: &str, detail: &str) -> String {
     serde_json::json!({ "system": true, "code": code, "detail": detail }).to_string()
-}
-
-/// 注册回执 JSON（v2：附 backlog / mode / ver）。
-pub fn registered_json(name: &str, backlog: usize, mode: &str, ver: u64) -> String {
-    serde_json::json!({
-        "system": true,
-        "code": "registered",
-        "detail": name,
-        "backlog": backlog,
-        "mode": mode,
-        "ver": ver,
-    })
-    .to_string()
 }

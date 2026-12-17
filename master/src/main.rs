@@ -1,11 +1,13 @@
 //! starfruit-master：主节点（管理者）入口。
 //!
-//! 星型拓扑 hub + 只读 Web 面板 + 内置管理者端点（inbox/outbox/wake）。
+//! 星型拓扑 hub + Web 面板（可视化只读 + 本机节点管理）+ 内置管理者端点（inbox/outbox/wake）。
 //! 全部 Rust 实现；由用户本地编译（不提供二进制）。
 //! 用法见 `--help` 与 SKILL.md。
 
+mod admin;
 mod agent;
 mod auth;
+mod binary;
 mod hub;
 mod nodesdoc;
 mod paths;
@@ -79,7 +81,7 @@ const HELP: &str = r#"starfruit-master —— 多节点 WS 协同主节点（管
                                       必须 --mode tls，且强制启用 JWT 令牌校验
   --mode plain|tls      运行模式：非加密(ws)/加密(wss)（默认 plain）
   --hub-addr <addr>     WS 消息枢纽监听地址（默认 127.0.0.1:10001，禁止 0.0.0.0）
-  --web-addr <addr>     Web 只读面板监听地址（默认 127.0.0.1:10002，禁止 0.0.0.0）
+  --web-addr <addr>     Web 面板监听地址（默认 127.0.0.1:10002，禁止 0.0.0.0）
   --cert <path>         TLS 证书 PEM（缺省在 data-dir 自动生成自签证书）
   --key <path>          TLS 私钥 PEM（与 --cert 同时提供）
   --jwt-secret <s>      JWT 签名密钥（缺省自动生成 data-dir/jwt-secret，0600 落盘）
@@ -282,7 +284,7 @@ fn print_banner(
     eprintln!("  运行模式   : {mode}（{mode_desc}）");
     eprintln!("  JWT 校验   : {jwt_desc}");
     eprintln!("  消息枢纽   : {server}");
-    eprintln!("  只读面板   : {web_scheme}://{web_addr}");
+    eprintln!("  Web 面板   : {web_scheme}://{web_addr}（可视化只读；节点管理仅限本机）");
     if let Some(url) = tunnel {
         eprintln!("  公网地址   : {url}（Cloudflare Tunnel 独立后台运行，主节点重启不影响）");
     }
@@ -524,19 +526,16 @@ fn main() {
     // 数据迁移检查（版本标记对比；当前版本间无结构变更）。
     update::check_migration(&cfg.data_dir);
 
-    // JWT 校验器：公网模式强制；local/lan 需 --require-jwt；--issue-token 亦需构造（签发用）。
-    let need_jwt = jwt_required(&cfg) || cfg.issue_token.is_some();
-    let auth = if need_jwt {
-        match TokenAuth::load_or_create(&cfg.data_dir, cfg.jwt_secret.as_deref(), cfg.jwt_ttl) {
-            Ok(a) => Some(Arc::new(a)),
-            Err(e) => {
-                eprintln!("[fatal] JWT 初始化失败: {e}");
-                std::process::exit(1);
-            }
+    // JWT 校验器：始终构造（面板节点管理需要随时签发令牌）；
+    // hub 是否强制校验由 jwt_required 决定（公网强制；local/lan 需 --require-jwt）。
+    let auth = match TokenAuth::load_or_create(&cfg.data_dir, cfg.jwt_secret.as_deref(), cfg.jwt_ttl) {
+        Ok(a) => Arc::new(a),
+        Err(e) => {
+            eprintln!("[fatal] JWT 初始化失败: {e}");
+            std::process::exit(1);
         }
-    } else {
-        None
     };
+    let auth = Some(auth);
 
     // --issue-token：签发令牌后打印并退出（不启动服务）；并入 tokens.json 供节点文档引用。
     if let Some(name) = cfg.issue_token.clone() {
@@ -654,8 +653,10 @@ async fn run(
     );
 
     // 工作团队：加载定义（成员名唯一已在解析时校验；不得与管理者名冲突）。
-    let team_def = match &cfg.team {
-        Some(path) => match Team::load(path) {
+    // 缺省路径 data-dir/team.json（面板节点管理落盘处）；文件缺失不致命。
+    let team_path = cfg.team.clone().unwrap_or_else(|| cfg.data_dir.join("team.json"));
+    let team_def = if team_path.exists() {
+        match Team::load(&team_path) {
             Ok(t) => {
                 if let Some(m) = t.members.iter().find(|m| m.name == cfg.manager_name) {
                     eprintln!("[fatal] 团队成员 {} 与主节点管理者名冲突（节点名称不可重复）。", m.name);
@@ -667,12 +668,17 @@ async fn run(
                 eprintln!("[fatal] {e}");
                 std::process::exit(1);
             }
-        },
-        None => None,
+        }
+    } else {
+        if cfg.team.is_some() {
+            eprintln!("[team] 团队文件 {} 不存在，忽略（可在面板「节点管理」中添加节点）", team_path.display());
+        }
+        None
     };
 
-    // 团队令牌：每次启动为全体会员重新签发（保证有效期充足），落盘 tokens.json（0600）。
-    let mut tokens: HashMap<String, String> = HashMap::new();
+    // 团队令牌：每次启动为全体会员重新签发（保证有效期充足）；
+    // 同时保留 tokens.json 中其它节点（面板管理签发）的令牌。
+    let mut tokens: HashMap<String, String> = nodesdoc::load_tokens(&cfg.data_dir);
     if jwt {
         if let (Some(t), Some(a)) = (&team_def, &auth) {
             for m in &t.members {
@@ -683,9 +689,10 @@ async fn run(
     }
 
     let jctx = join_ctx(&cfg, mode, &hub_addr, jwt);
-    let team_view = team_def.as_ref().map(|t| Arc::new(t.view_with_tokens(&jctx, &tokens)));
+    let team_shared = Arc::new(tokio::sync::Mutex::new(team_def.clone()));
+    let team_view = team_def.as_ref().map(|t| t.view_with_tokens(&jctx, &tokens));
 
-    // Web 只读面板（端口占用自动 +1）。
+    // Web 面板（端口占用自动 +1）。
     let (web_listener, web_addr) = match bind_with_retry(&cfg.web_addr).await {
         Ok(v) => v,
         Err(e) => {
@@ -693,13 +700,29 @@ async fn run(
             std::process::exit(1);
         }
     };
+    let admin = Arc::new(admin::Admin::new(
+        state.clone(),
+        cfg.data_dir.clone(),
+        team_path,
+        team_shared.clone(),
+        tokens.clone(),
+        auth.clone().expect("JWT 校验器始终构造"),
+        jctx.clone(),
+        jwt,
+        cfg.manager_name.clone(),
+        cfg.deploy.as_str().to_string(),
+        mode.as_str().to_string(),
+        hub_addr.clone(),
+        web_addr.clone(),
+        cfg.tunnel_url.clone(),
+    ));
     tokio::spawn(web::serve(
         state.clone(),
         web_listener,
         web_addr.clone(),
         cfg.mode,
         acceptor.clone(),
-        team_view.clone(),
+        admin.clone(),
     ));
 
     // 内置管理者端点（inbox/outbox/wake）。
@@ -726,7 +749,7 @@ async fn run(
         server: format!("{scheme}://{hub_addr}"),
         web: format!("{web_scheme}://{web_addr}"),
         data_dir: cfg.data_dir.display().to_string(),
-        team: team_def.clone(),
+        team: team_shared.clone(),
         jwt,
         tunnel_url: cfg.tunnel_url.clone(),
     };
@@ -790,6 +813,8 @@ async fn run(
         _ => team::print_reminder(),
     }
 
+    // hub 强制 JWT 仅在 jwt_required 时（面板签发令牌不影响接入校验策略）。
+    let hub_auth = if jwt { auth.clone() } else { None };
     loop {
         tokio::select! {
             accept = listener.accept() => {
@@ -797,7 +822,7 @@ async fn run(
                     Ok((stream, peer_addr)) => {
                         let state = state.clone();
                         let acceptor = acceptor.clone();
-                        let auth = auth.clone();
+                        let auth = hub_auth.clone();
                         tokio::spawn(async move {
                             if let Err(e) = hub::serve(stream, state, mode, acceptor, auth).await {
                                 eprintln!("[hub] {peer_addr} 连接结束: {e}");

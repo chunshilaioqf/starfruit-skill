@@ -330,6 +330,65 @@ check "wake-setup：唤醒桥触发唤醒命令" "grep -q 'wake-setup-e2e' $WORK
 [ -f "$WORK/wake-setup-test/wake-bridge.pid" ] && kill "$(cat "$WORK/wake-setup-test/wake-bridge.pid")" 2>/dev/null
 echo '{}' >> "$WAKE_LOG"  # 让残留的 tail 管道收到 SIGPIPE 退出
 
+echo "── 17. 二进制帧传输（enc 协商 + 跨编码互通 + 离线投递）──"
+check "默认客户端协商二进制（主节点日志 enc=bin）" "grep -q 'enc=bin' $WORK/master-plain.log"
+check "/api/nodes 含 enc 字段" "curl -sf http://127.0.0.1:19502/api/nodes | grep -q '\"enc\":\"bin\"'"
+python3 "$NODE_PY" --name worker-txt --mode plain --enc text --server ws://127.0.0.1:19501 \
+  --data-dir "$WORK/plain" >"$WORK/worker-txt.log" 2>&1 &
+echo $! > "$WORK/worker-txt.pid"
+"$NODE_RS" --name worker-bin --mode plain --server ws://127.0.0.1:19501 \
+  --data-dir "$WORK/plain" >"$WORK/worker-bin.log" 2>&1 &
+echo $! > "$WORK/worker-bin.pid"
+sleep 2
+check "--enc text 客户端回退文本帧" "grep -q '帧编码 text 文本' $WORK/worker-txt.log"
+check "Rust 节点默认协商二进制" "grep -q '帧编码 bin 二进制' $WORK/worker-bin.log"
+check "Python 节点默认协商二进制" "grep -q '帧编码 bin 二进制' $WORK/worker-py.log"
+check "Node.js 节点默认协商二进制" "grep -q '帧编码 bin 二进制' $WORK/worker-js.log"
+echo '{"to":"worker-txt","type":"task","text":"e2e-bin2txt"}' >> "$WORK/plain/worker-bin.outbox.jsonl"
+echo '{"to":"worker-bin","type":"task","text":"e2e-txt2bin"}' >> "$WORK/plain/worker-txt.outbox.jsonl"
+sleep 1.5
+check "二进制节点 → 文本节点消息送达" "grep -q e2e-bin2txt $WORK/plain/worker-txt.inbox.jsonl"
+check "文本节点 → 二进制节点消息送达" "grep -q e2e-txt2bin $WORK/plain/worker-bin.inbox.jsonl"
+kill "$(cat "$WORK/worker-bin.pid")" 2>/dev/null; sleep 0.6
+echo '{"to":"worker-bin","type":"chat","text":"e2e-bin-queued"}' >> "$WORK/plain/manager.outbox.jsonl"
+sleep 1
+"$NODE_RS" --name worker-bin --mode plain --server ws://127.0.0.1:19501 \
+  --data-dir "$WORK/plain" >>"$WORK/worker-bin.log" 2>&1 &
+echo $! > "$WORK/worker-bin.pid"
+sleep 1.5
+check "离线队列按二进制编码投递（重连后 inbox 收到）" "grep -q e2e-bin-queued $WORK/plain/worker-bin.inbox.jsonl"
+
+echo "── 18. 本机节点管理 API + 接入地址信息 ──"
+ADMIN_H='X-Starfruit-Admin: 1'
+check "管理写接口缺少自定义头被拒（403）" \
+  "[ \$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:19502/api/manage/add -d '{\"name\":\"x\"}') = 403 ]"
+check "添加节点（含签发令牌）" \
+  "curl -sf -X POST http://127.0.0.1:19502/api/manage/add -H '$ADMIN_H' -H 'Content-Type: application/json' -d '{\"name\":\"adm-node\",\"role\":\"tester\",\"note\":\"e2e\"}' | grep -q '\"ok\":true'"
+check "名册落盘 team.json（含 adm-node）" "grep -q adm-node '$WORK/plain/team.json'"
+check "令牌落盘 tokens.json（含 adm-node）" "grep -q adm-node '$WORK/plain/tokens.json'"
+check "管理列表含节点与令牌" "curl -sf http://127.0.0.1:19502/api/manage/nodes | grep -q adm-node"
+check "管理列表含三种网络地址字段" "curl -sf http://127.0.0.1:19502/api/manage/nodes | grep -q '\"addresses\"'"
+check "/api/team 即时反映新成员提示词" "curl -sf http://127.0.0.1:19502/api/team | grep -q adm-node"
+check "修改节点角色" \
+  "curl -sf -X POST http://127.0.0.1:19502/api/manage/update -H '$ADMIN_H' -H 'Content-Type: application/json' -d '{\"name\":\"adm-node\",\"role\":\"reviewer\"}' | grep -q '\"ok\":true'"
+check "重签令牌" \
+  "curl -sf -X POST http://127.0.0.1:19502/api/manage/token -H '$ADMIN_H' -H 'Content-Type: application/json' -d '{\"name\":\"adm-node\"}' | grep -q '\"token\"'"
+check "重复添加同名被拒" \
+  "curl -s -X POST http://127.0.0.1:19502/api/manage/add -H '$ADMIN_H' -H 'Content-Type: application/json' -d '{\"name\":\"adm-node\"}' | grep -q '\"ok\":false'"
+check "与 manager 同名被拒" \
+  "curl -s -X POST http://127.0.0.1:19502/api/manage/add -H '$ADMIN_H' -H 'Content-Type: application/json' -d '{\"name\":\"manager\"}' | grep -q '\"ok\":false'"
+check "删除节点" \
+  "curl -sf -X POST http://127.0.0.1:19502/api/manage/delete -H '$ADMIN_H' -H 'Content-Type: application/json' -d '{\"name\":\"adm-node\"}' | grep -q '\"ok\":true'"
+check "删除后名册不再含该节点" "! curl -sf http://127.0.0.1:19502/api/manage/nodes | grep -q adm-node"
+check "删除在线节点即断开（disconnected:true）" \
+  "curl -sf -X POST http://127.0.0.1:19502/api/manage/add -H '$ADMIN_H' -H 'Content-Type: application/json' -d '{\"name\":\"worker-txt\"}' >/dev/null && curl -sf -X POST http://127.0.0.1:19502/api/manage/delete -H '$ADMIN_H' -H 'Content-Type: application/json' -d '{\"name\":\"worker-txt\"}' | grep -q '\"disconnected\":true'"
+check "/api/info 含部署模式与本机地址" \
+  "curl -sf http://127.0.0.1:19502/api/info | grep -q 'ws://127.0.0.1:19501'"
+check "/api/info local 部署不给出局域网地址" \
+  "curl -sf http://127.0.0.1:19502/api/info | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d[\"deploy\"]==\"local\" and d[\"addresses\"][\"local\"] and d[\"addresses\"][\"lan\"] is None'"
+check "面板含节点管理按钮与地址栏" "curl -sf http://127.0.0.1:19502/ | grep -q 'manage-btn' && curl -sf http://127.0.0.1:19502/ | grep -q 'addr-bar'"
+check "面板 app.js 含管理接口调用" "curl -sf http://127.0.0.1:19502/app.js | grep -q 'X-Starfruit-Admin'"
+
 echo
 echo "════════ 结果: ✅ $PASS 通过 / ❌ $FAIL 失败 ════════"
 [ "$FAIL" -eq 0 ]

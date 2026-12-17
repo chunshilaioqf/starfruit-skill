@@ -22,7 +22,7 @@
     </div>
     <div class="brand-text">
       <h1>starfruit</h1>
-      <p><span data-i18n="subtitle">多节点 WS 协同面板</span> <span class="ro-badge">READ-ONLY</span></p>
+      <p><span data-i18n="subtitle">多节点 WS 协同面板</span> <span class="ro-badge" data-i18n="roBadge">管理限本机</span></p>
     </div>
   </div>
   <div class="chips">
@@ -31,6 +31,7 @@
     <div class="chip"><span class="chip-label" data-i18n="msgs">消息总数</span><span class="chip-value" id="stat-msgs">–</span></div>
     <div class="chip"><span class="chip-label" data-i18n="uptime">运行时长</span><span class="chip-value" id="stat-uptime">–</span></div>
     <div class="chip live-chip"><span class="live-dot" id="live-dot"></span><span class="chip-value" id="live-state">…</span></div>
+    <button id="manage-btn" class="chip chip-btn" type="button"><span class="chip-value">⚙ <span data-i18n="manage">节点管理</span></span></button>
     <button id="history-btn" class="chip chip-btn" type="button"><span class="chip-value">▤ <span data-i18n="history">消息历史</span></span></button>
     <button id="lang-btn" class="chip chip-btn" type="button" title="中文 / English"><span class="chip-value" id="lang-label">EN</span></button>
   </div>
@@ -40,6 +41,8 @@
   <span id="update-text"></span>
   <a id="update-link" href="https://github.com/chunshilaioqf/starfruit-skill" target="_blank" rel="noopener" data-i18n="viewRepo">前往仓库</a>
 </div>
+
+<div id="addr-bar" class="addr-bar glass" hidden></div>
 
 <main class="layout">
   <section class="panel nodes-panel glass">
@@ -105,8 +108,49 @@
   </div>
 </div>
 
+<div id="manage-mask" class="modal-mask" hidden>
+  <div class="modal glass manage-modal" role="dialog" aria-modal="true">
+    <div class="history-head">
+      <h2><span class="h-icon">⚙</span><span data-i18n="manage">节点管理</span></h2>
+      <button id="manage-close" class="modal-close" type="button" aria-label="close">✕</button>
+    </div>
+    <div class="manage-body">
+      <p class="hint manage-hint" data-i18n="manageHint">仅限本机（127.0.0.1）操作 · 名册与令牌落盘主节点数据目录 · 节点进程仍由各机器自行启动</p>
+      <section class="manage-sec">
+        <h3 data-i18n="connAddr">接入地址（按部署模式）</h3>
+        <div id="manage-addrs" class="manage-addrs"></div>
+      </section>
+      <section class="manage-sec">
+        <h3 data-i18n="addNode">添加节点</h3>
+        <form id="add-form" class="add-form">
+          <input id="add-name" type="text" maxlength="64" required data-i18n-ph="namePh" placeholder="节点名（全网唯一）">
+          <input id="add-role" type="text" maxlength="32" data-i18n-ph="rolePh" placeholder="角色（默认 worker）">
+          <input id="add-note" type="text" maxlength="120" data-i18n-ph="notePh" placeholder="备注（可选）">
+          <button class="btn" type="submit" data-i18n="add">添加</button>
+        </form>
+        <p id="manage-msg" class="manage-msg" hidden></p>
+      </section>
+      <section class="manage-sec">
+        <h3 data-i18n="nodeRoster">节点名册</h3>
+        <div class="table-wrap">
+          <table id="manage-table">
+            <thead>
+              <tr>
+                <th data-i18n="thName">节点</th><th data-i18n="thRole">角色</th>
+                <th data-i18n="thOnline">状态</th><th data-i18n="thEnc">编码</th>
+                <th data-i18n="thToken">令牌</th><th data-i18n="thActions">操作</th>
+              </tr>
+            </thead>
+            <tbody id="manage-body"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+
 <footer class="foot">
-  starfruit panel · <span data-i18n="foot">无鉴权 · 全部只读</span> · <span id="foot-mode"></span>
+  starfruit panel · <span data-i18n="foot">可视化只读 · 节点管理仅限本机</span> · <span id="foot-mode"></span>
   · <a id="repo-link" href="https://github.com/chunshilaioqf/starfruit-skill" target="_blank" rel="noopener">GitHub</a>
   · <span id="foot-version"></span>
 </footer>

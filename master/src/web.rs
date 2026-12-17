@@ -1,6 +1,8 @@
-//! Web 只读面板：极简 HTTP/1.1 服务（静态页 + JSON API + SSE），无鉴权、全只读。
+//! Web 面板：极简 HTTP/1.1 服务（静态页 + JSON API + SSE），面件由 `include_str!` 嵌入二进制。
 //!
-//! 依赖零外部 HTTP 框架：手写请求头解析 + 固定路由，面件由 `include_str!` 嵌入二进制。
+//! 可视化部分无鉴权、只读；v0.12.0 新增**本机节点管理**写接口（/api/manage/*）：
+//! 仅接受回环对端（127.0.0.1/::1）且必须携带 `X-Starfruit-Admin: 1` 请求头
+//! （阻断跨站表单/简单请求伪造），无额外鉴权。
 
 use std::sync::Arc;
 
@@ -8,8 +10,8 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::admin::Admin;
 use crate::protocol::{now_ms, sniff, Mode, Sniff, State};
-use crate::team::TeamView;
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const STYLE_CSS: &str = include_str!("../static/style.css");
@@ -23,6 +25,8 @@ const FAVICON_128: &[u8] = include_bytes!("../static/img/favicon-128.png");
 const FAVICON_256: &[u8] = include_bytes!("../static/img/favicon-256.png");
 const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../static/img/apple-touch-icon.png");
 
+const BODY_CAP: usize = 64 * 1024;
+
 /// 启动面板监听（TLS 模式复用主节点证书）；监听套接字由调用方绑定（支持端口占用 +1）。
 pub async fn serve(
     state: Arc<State>,
@@ -30,10 +34,10 @@ pub async fn serve(
     addr: String,
     mode: Mode,
     tls: Option<tokio_rustls::TlsAcceptor>,
-    team: Option<Arc<TeamView>>,
+    admin: Arc<Admin>,
 ) {
     eprintln!(
-        "[web] 只读面板监听 {}://{}",
+        "[web] 面板监听 {}://{}（可视化只读；节点管理仅限本机）",
         if mode == Mode::Tls { "https" } else { "http" },
         addr
     );
@@ -42,9 +46,9 @@ pub async fn serve(
             Ok((stream, _)) => {
                 let state = state.clone();
                 let tls = tls.clone();
-                let team = team.clone();
+                let admin = admin.clone();
                 tokio::spawn(async move {
-                    let _ = handle(stream, state, mode, tls, team).await;
+                    let _ = handle(stream, state, mode, tls, admin).await;
                 });
             }
             Err(e) => eprintln!("[web] accept 失败: {e}"),
@@ -57,8 +61,14 @@ async fn handle(
     state: Arc<State>,
     mode: Mode,
     tls: Option<tokio_rustls::TlsAcceptor>,
-    team: Option<Arc<TeamView>>,
+    admin: Arc<Admin>,
 ) -> std::io::Result<()> {
+    // 管理接口按对端地址拦截：仅回环（127.0.0.1/::1）可写。
+    let loopback = raw
+        .peer_addr()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
+
     // 嗅探：加密方式不对 → 明文报错（与 hub 同语义）。
     let mut head = [0u8; 1];
     if raw.peek(&mut head).await? == 0 {
@@ -77,16 +87,17 @@ async fn handle(
             let stream = acc.accept(raw).await.map_err(|e| {
                 std::io::Error::other(format!("TLS 握手失败: {e}"))
             })?;
-            handle_http(stream, state, team).await
+            handle_http(stream, state, admin, loopback).await
         }
-        _ => handle_http(raw, state, team).await,
+        _ => handle_http(raw, state, admin, loopback).await,
     }
 }
 
 async fn handle_http<S>(
     mut stream: S,
     state: Arc<State>,
-    team: Option<Arc<TeamView>>,
+    admin: Arc<Admin>,
+    loopback: bool,
 ) -> std::io::Result<()>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
@@ -94,33 +105,105 @@ where
     // 读请求头（上限 16KB）。
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
-    loop {
+    let sep = loop {
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
             return Ok(());
         }
         buf.extend_from_slice(&chunk[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16 * 1024 {
-            break;
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i;
         }
-    }
-    let head = String::from_utf8_lossy(&buf);
+        if buf.len() > 16 * 1024 {
+            return write_resp(&mut stream, 400, "text/plain; charset=utf-8", b"head too large").await;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..sep]).to_string();
+    let mut body = buf[sep + 4..].to_vec();
     let mut parts = head.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("/");
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("/").to_string();
+
+    // 请求头小写索引（content-length / x-starfruit-admin）。
+    let header = |name: &str| -> Option<String> {
+        head.lines().skip(1).find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case(name) {
+                Some(v.trim().to_string())
+            } else {
+                None
+            }
+        })
+    };
+
+    if method == "POST" {
+        let len: usize = header("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if len > BODY_CAP {
+            return write_resp(&mut stream, 413, "text/plain; charset=utf-8", b"body too large").await;
+        }
+        while body.len() < len {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(len);
+    }
+
+    let (path_only, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path.as_str(), None),
+    };
+
+    // ── 本机节点管理（写 + 含令牌的读）：仅回环对端 + 自定义请求头。──
+    if path_only.starts_with("/api/manage/") {
+        if !loopback {
+            return write_json_err(&mut stream, 403, "节点管理仅限本机（127.0.0.1）访问").await;
+        }
+        if method == "POST" && header("x-starfruit-admin").as_deref() != Some("1") {
+            return write_json_err(&mut stream, 403, "缺少 X-Starfruit-Admin: 1 请求头").await;
+        }
+        let v: Value = if method == "POST" {
+            match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_json_err(&mut stream, 400, &format!("JSON 解析失败: {e}")).await;
+                }
+            }
+        } else {
+            Value::Null
+        };
+        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let result: Result<Value, String> = match (method.as_str(), path_only) {
+            ("GET", "/api/manage/nodes") => Ok(admin.nodes_json().await),
+            ("POST", "/api/manage/add") => admin.add(&s("name"), &s("role"), &s("note")).await,
+            ("POST", "/api/manage/update") => {
+                admin.update(&s("name"), &s("new_name"), &s("role"), &s("note")).await
+            }
+            ("POST", "/api/manage/delete") => admin.delete(&s("name")).await,
+            ("POST", "/api/manage/token") => admin.reissue(&s("name")).await,
+            _ => {
+                return write_resp(&mut stream, 405, "text/plain; charset=utf-8", b"method not allowed").await;
+            }
+        };
+        return match result {
+            Ok(data) => write_json(&mut stream, &serde_json::json!({ "ok": true, "data": data })).await,
+            Err(e) => write_json_err(&mut stream, 400, &e).await,
+        };
+    }
+
     if method != "GET" {
         return write_resp(
             &mut stream,
             405,
             "text/plain; charset=utf-8",
-            "只读面板仅支持 GET".as_bytes(),
+            "面板仅支持 GET（管理接口为 POST /api/manage/*）".as_bytes(),
         )
         .await;
     }
-    let (path_only, query) = match path.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (path, None),
-    };
 
     match path_only {
         "/" | "/index.html" => {
@@ -157,8 +240,8 @@ where
         "/static/img/apple-touch-icon.png" => {
             write_resp(&mut stream, 200, "image/png", APPLE_TOUCH_ICON).await
         }
-        // 工作团队：加入提示词（代码区展示 + 一键复制），仅在配置了 --team 时可用。
-        "/team" => match &team {
+        // 工作团队：加入提示词（代码区展示 + 一键复制），名册变动即时反映。
+        "/team" => match admin.view().await {
             Some(t) => {
                 write_resp(&mut stream, 200, "text/html; charset=utf-8", t.html.as_bytes()).await
             }
@@ -167,24 +250,23 @@ where
                     &mut stream,
                     404,
                     "text/plain; charset=utf-8",
-                    "未配置工作团队（主节点以 --team <team.json> 启动后可用）".as_bytes(),
+                    "未配置工作团队（面板「节点管理」添加节点后可用）".as_bytes(),
                 )
                 .await
             }
         },
-        "/team-prompts.md" => match &team {
+        "/team-prompts.md" => match admin.view().await {
             Some(t) => {
                 write_resp(&mut stream, 200, "text/markdown; charset=utf-8", t.markdown.as_bytes())
                     .await
             }
-            None => {
-                write_resp(&mut stream, 404, "text/plain; charset=utf-8", b"no team").await
-            }
+            None => write_resp(&mut stream, 404, "text/plain; charset=utf-8", b"no team").await,
         },
-        "/api/team" => match &team {
+        "/api/team" => match admin.view().await {
             Some(t) => write_json(&mut stream, &t.json).await,
             None => write_json(&mut stream, &serde_json::json!({ "team": null })).await,
         },
+        "/api/info" => write_json(&mut stream, &admin.info_json()).await,
         "/api/nodes" => {
             let body = nodes_json(&state).await;
             write_json(&mut stream, &body).await
@@ -212,6 +294,7 @@ async fn nodes_json(state: &Arc<State>) -> Value {
                 "name": name,
                 "role": m.role,
                 "mode": m.mode,
+                "enc": m.enc,
                 "online": m.online,
                 "internal": m.internal,
                 "connected_at_ms": m.connected_at_ms,
@@ -268,7 +351,7 @@ async fn stats_json(state: &Arc<State>) -> Value {
     })
 }
 
-/// SSE：实时推送 message / node_join / node_leave 事件。
+/// SSE：实时推送 message / node_join / node_leave / team_changed 事件。
 async fn sse<S>(mut stream: S, state: Arc<State>) -> std::io::Result<()>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
@@ -318,6 +401,20 @@ where
     .await
 }
 
+async fn write_json_err<S>(stream: &mut S, status: u16, msg: &str) -> std::io::Result<()>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let body = serde_json::json!({ "ok": false, "error": msg });
+    write_resp(
+        stream,
+        status,
+        "application/json; charset=utf-8",
+        body.to_string().as_bytes(),
+    )
+    .await
+}
+
 async fn write_resp<S>(
     stream: &mut S,
     status: u16,
@@ -329,8 +426,11 @@ where
 {
     let reason = match status {
         200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        413 => "Payload Too Large",
         _ => "OK",
     };
     let header = format!(
